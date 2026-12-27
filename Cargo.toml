@@ -1,0 +1,84 @@
+[workspace]
+exclude = ["vendor"]
+
+[package]
+name = "diascope"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/novakr12/diascope"
+description = "Single-binary, folder-native photo and video gallery"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:ashpd", "dep:iced", "dep:resvg", "dep:windows-sys"]
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
+fast_image_resize = "5"
+futures-core = "0.3"
+iced = { version = "0.14", default-features = false, features = [
+    "advanced",
+    "crisp",
+    "image-without-codecs",
+    "linux-theme-detection",
+    "tiny-skia",
+    "tokio",
+    "wayland",
+    "x11",
+], optional = true }
+if-addrs = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+imagesize = "0.15"
+jpeg-decoder = { version = "0.3", default-features = false }
+kamadak-exif = "0.6"
+notify = "8"
+qrcode = { version = "0.15", default-features = false }
+resvg = { version = "0.48", default-features = false, optional = true }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["file_chooser", "tokio"], optional = true }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
+
+[dev-dependencies]
+iced_test = "0.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
+
+[profile.dev.package]
+fast_image_resize.opt-level = 3
+fdeflate.opt-level = 3
+image.opt-level = 3
+jpeg-decoder.opt-level = 3
+miniz_oxide.opt-level = 3
+png.opt-level = 3
+simd-adler32.opt-level = 3
+zune-jpeg.opt-level = 3
+
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

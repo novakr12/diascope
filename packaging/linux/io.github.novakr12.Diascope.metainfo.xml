@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.novakr12.Diascope</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Diascope</name>
+  <summary>Private, folder-native photo and video gallery</summary>
+  <developer id="io.github.novakr12">
+    <name>novakr12</name>
+  </developer>
+  <description>
+    <p>
+      Diascope shows a folder of photos and videos as a timeline sorted by date.
+      It only reads your files: nothing in the folder is moved, renamed, changed
+      or deleted.
+    </p>
+    <ul>
+      <li>Browse by date or by folder, search by file name, folder or camera, and open photos full screen with zoom and camera details.</li>
+      <li>New files in the folder show up on their own.</li>
+      <li>Videos open in your video player. Their thumbnails need ffmpeg.</li>
+      <li>Share the gallery with a phone as a read-only web page on your local network or Tailscale. There is no password, so anyone who can reach the address can look at it while sharing is on.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.novakr12.Diascope.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Photos by day next to the folder tree</caption>
+      <image>https://raw.githubusercontent.com/novakr12/diascope/main/screenshots/timeline.png</image>
+    </screenshot>
+  </screenshots>
+  <provides>
+    <binary>diascope</binary>
+  </provides>
+  <url type="homepage">https://github.com/novakr12/diascope</url>
+  <url type="bugtracker">https://github.com/novakr12/diascope/issues</url>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+    <category>Viewer</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-27">
+      <description>
+        <p>Initial release of Diascope.</p>
+      </description>
+    </release>
+  </releases>
+</component>

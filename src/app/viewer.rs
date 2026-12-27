@@ -1,0 +1,954 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use diascope::db::{MediaItem, TimelineItem};
+use diascope::thumbs::{LARGEST_EDGE, ThumbSize};
+use fast_image_resize::{FilterType, ResizeOptions};
+use iced::advanced::graphics::core::touch;
+use iced::advanced::image::{FilterMethod, Image, Renderer as _};
+use iced::advanced::mouse::{Click, click};
+use iced::advanced::renderer::Renderer as _;
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
+use iced::widget::image::Handle;
+use iced::{
+    Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, mouse, task,
+    window,
+};
+use image::RgbImage;
+
+use super::Message;
+use super::motion::{Motion, between};
+use super::thumbnails::resized;
+
+const HIGHEST_ZOOM: f32 = 6.0;
+const TOGGLED_ZOOM: f32 = 2.5;
+pub const ZOOM_STEP: f32 = 1.35;
+const DRAG_DISTANCE: f32 = 4.0;
+const SWIPE_DISTANCE: f32 = 48.0;
+const EDGE_STEP: u32 = 1024;
+const BANDS: usize = 4;
+const SLIDE_MS: u64 = 200;
+const SLIDE_GAP: f32 = 16.0;
+const ZOOM_MS: u64 = 160;
+pub const STAGE_COLOR: Color = Color::from_rgb8(8, 8, 10);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+#[derive(Clone, PartialEq)]
+pub struct Picture(pub Arc<RgbImage>);
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Picture({}x{})", self.0.width(), self.0.height())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom {
+    pub scale: f32,
+    pub pan: Vector,
+}
+
+const FITTED: Zoom = Zoom {
+    scale: 1.0,
+    pan: Vector::ZERO,
+};
+
+#[derive(Debug)]
+pub struct Viewer {
+    pub index: usize,
+    pub item: TimelineItem,
+    pub media: Option<MediaItem>,
+    pub has_details: bool,
+    pub zoom: Zoom,
+    zooming: Option<(Motion, Zoom, Zoom)>,
+    slide: Option<Slide>,
+    stage: Size,
+    scale: f32,
+    previews: HashMap<PhotoKey, Picture>,
+    original: Option<(u32, Picture)>,
+    loading: HashMap<(PhotoKey, ThumbSize), task::Handle>,
+    failed: HashMap<(PhotoKey, ThumbSize), String>,
+    frame: RefCell<Option<(FrameKey, Option<Frame>)>>,
+}
+
+type PhotoKey = (u64, i64);
+type FrameKey = (PhotoKey, Option<u32>, Zoom, bool, Size, f32);
+
+fn key_of(item: TimelineItem) -> PhotoKey {
+    (item.id, item.mtime_ns)
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub handle: Handle,
+    pub place: Rectangle,
+}
+
+#[derive(Debug)]
+struct Slide {
+    motion: Motion,
+    direction: f32,
+    last: Option<Frame>,
+}
+
+impl Viewer {
+    pub fn new(index: usize, item: TimelineItem, scale: f32) -> Self {
+        Self {
+            index,
+            item,
+            media: None,
+            has_details: false,
+            zoom: FITTED,
+            zooming: None,
+            slide: None,
+            stage: Size::ZERO,
+            scale,
+            previews: HashMap::new(),
+            original: None,
+            loading: HashMap::new(),
+            failed: HashMap::new(),
+            frame: RefCell::default(),
+        }
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.target().scale > 1.01
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.picture().is_none() && self.error().is_none()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        let preview = (key_of(self.item), ThumbSize::Lg);
+        self.failed.get(&preview).map(String::as_str)
+    }
+
+    pub fn show(&mut self, index: usize, item: TimelineItem) {
+        self.index = index;
+        self.item = item;
+        self.media = None;
+        self.zoom = FITTED;
+        self.zooming = None;
+        self.original = None;
+    }
+
+    pub fn slide_to(&mut self, index: usize, item: TimelineItem) {
+        self.slide = Some(Slide {
+            motion: Motion::new(SLIDE_MS),
+            direction: if index > self.index { 1.0 } else { -1.0 },
+            last: self.frame(),
+        });
+        self.show(index, item);
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.slide.is_some() || self.zooming.is_some()
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(slide) = &mut self.slide {
+            slide.motion.tick(now);
+        }
+        self.slide.take_if(|slide| slide.motion.is_over());
+        if let Some((motion, from, to)) = &mut self.zooming {
+            motion.tick(now);
+            let at = |from, to| between(from, to, motion.share());
+            self.zoom = Zoom {
+                scale: at(from.scale, to.scale),
+                pan: Vector::new(at(from.pan.x, to.pan.x), at(from.pan.y, to.pan.y)),
+            };
+        }
+        if let Some((_, _, to)) = self.zooming.take_if(|(motion, ..)| motion.is_over()) {
+            self.zoom = to;
+        }
+    }
+
+    fn target(&self) -> Zoom {
+        self.zooming.as_ref().map_or(self.zoom, |(_, _, to)| *to)
+    }
+
+    fn stop_zooming(&mut self) {
+        self.zoom = self.target();
+        self.zooming = None;
+    }
+
+    pub fn zoom_smoothly(&mut self, factor: f32, at: Vector) {
+        let from = self.zoom;
+        self.stop_zooming();
+        self.zoom_to(self.zoom.scale * factor, at);
+        let to = std::mem::replace(&mut self.zoom, from);
+        self.zooming = (from != to).then(|| (Motion::new(ZOOM_MS), from, to));
+    }
+
+    pub fn preview(&self) -> Option<&Picture> {
+        self.previews.get(&key_of(self.item))
+    }
+
+    pub fn place_on_page(&self) -> Rectangle {
+        self.place() * (1.0 / self.scale)
+    }
+
+    pub fn stage(&self) -> Size {
+        self.stage
+    }
+
+    pub fn resize(&mut self, stage: Size, scale: f32) {
+        self.stage = stage;
+        self.scale = scale;
+        self.slide = None;
+        self.stop_zooming();
+        self.zoom.pan = self.within_reach(self.zoom);
+    }
+
+    fn picture(&self) -> Option<&Picture> {
+        let original = self.original.as_ref().map(|(_, picture)| picture);
+        original.or_else(|| self.previews.get(&key_of(self.item)))
+    }
+
+    fn natural_size(&self) -> Size {
+        let picture = || self.picture().map(|picture| picture.0.dimensions());
+        let (width, height) = match (self.item.width, self.item.height) {
+            (0, _) | (_, 0) => picture().unwrap_or((4, 3)),
+            size => size,
+        };
+        Size::new(width as f32, height as f32) * (1.0 / self.scale)
+    }
+
+    fn shown_size(&self, zoom: f32) -> Size {
+        let photo = self.natural_size();
+        let fit = (self.stage.width / photo.width)
+            .min(self.stage.height / photo.height)
+            .min(1.0);
+        photo * (fit * zoom)
+    }
+
+    fn within_reach(&self, Zoom { scale, pan }: Zoom) -> Vector {
+        let shown = self.shown_size(scale);
+        let reach = |shown: f32, stage: f32| ((shown - stage) / 2.0).max(0.0);
+        let x = reach(shown.width, self.stage.width);
+        let y = reach(shown.height, self.stage.height);
+        Vector::new(pan.x.clamp(-x, x), pan.y.clamp(-y, y))
+    }
+
+    pub fn zoom_to(&mut self, scale: f32, at: Vector) {
+        self.stop_zooming();
+        let scale = scale.clamp(1.0, HIGHEST_ZOOM);
+        let scale = if scale < 1.03 { 1.0 } else { scale };
+        let ratio = scale / self.zoom.scale;
+        let pan = at - (at - self.zoom.pan) * ratio;
+        self.zoom.scale = scale;
+        self.zoom.pan = self.within_reach(Zoom { scale, pan });
+    }
+
+    pub fn toggle_zoom(&mut self, at: Vector) {
+        let scale = if self.is_zoomed() { 1.0 } else { TOGGLED_ZOOM };
+        self.zoom_smoothly(scale / self.target().scale, at);
+    }
+
+    pub fn pan_by(&mut self, distance: Vector) {
+        self.stop_zooming();
+        let pan = self.zoom.pan + distance;
+        self.zoom.pan = self.within_reach(Zoom { pan, ..self.zoom });
+    }
+
+    pub fn wanted(
+        &mut self,
+        neighbours: [Option<TimelineItem>; 2],
+    ) -> Vec<(TimelineItem, ThumbSize)> {
+        let near: Vec<TimelineItem> = std::iter::once(self.item)
+            .chain(neighbours.into_iter().flatten())
+            .collect();
+        let current = key_of(self.item);
+        let is_near = |photo: PhotoKey, size: ThumbSize| match size {
+            ThumbSize::Original(_) => photo == current,
+            _ => near.iter().any(|item| key_of(*item) == photo),
+        };
+        self.previews.retain(|key, _| is_near(*key, ThumbSize::Lg));
+        self.loading.retain(|(key, size), _| is_near(*key, *size));
+        self.failed.retain(|(key, size), _| is_near(*key, *size));
+
+        let mut wanted: Vec<_> = near
+            .iter()
+            .filter(|item| !self.previews.contains_key(&key_of(**item)))
+            .map(|item| (*item, ThumbSize::Lg))
+            .collect();
+        match (self.wanted_edge(), &self.original) {
+            (None, _) => self.original = None,
+            (Some(edge), Some((loaded, _))) if (edge..=edge * 2).contains(loaded) => {}
+            (Some(edge), _) => {
+                let is_original = |(_, size): &(_, _)| matches!(size, ThumbSize::Original(_));
+                if !self.loading.keys().any(is_original) {
+                    wanted.push((self.item, ThumbSize::Original(edge)));
+                }
+            }
+        }
+        wanted.retain(|(item, size)| {
+            let load = (key_of(*item), *size);
+            !self.loading.contains_key(&load) && !self.failed.contains_key(&load)
+        });
+        wanted
+    }
+
+    fn wanted_edge(&self) -> Option<u32> {
+        let preview = &self.previews.get(&key_of(self.item))?.0;
+        let available = preview.width().max(preview.height());
+        let original = self.item.width.max(self.item.height).min(LARGEST_EDGE);
+        let shown = self.shown_size(self.target().scale) * self.scale;
+        let drawn = shown.width.max(shown.height);
+        let is_sharp = original <= available || drawn <= available as f32 * 1.02;
+        if self.item.is_video || is_sharp {
+            return None;
+        }
+        Some((drawn as u32).next_multiple_of(EDGE_STEP).min(original))
+    }
+
+    pub fn started(&mut self, item: TimelineItem, size: ThumbSize, load: task::Handle) {
+        self.loading
+            .insert((key_of(item), size), load.abort_on_drop());
+    }
+
+    pub fn loaded(
+        &mut self,
+        item: TimelineItem,
+        size: ThumbSize,
+        picture: Result<Picture, String>,
+    ) {
+        let load = (key_of(item), size);
+        self.loading.remove(&load);
+        match (picture, size) {
+            (Err(err), _) => {
+                self.failed.insert(load, err);
+            }
+            (Ok(picture), ThumbSize::Original(edge)) => {
+                if load.0 == key_of(self.item) {
+                    self.original = Some((edge, picture));
+                }
+            }
+            (Ok(picture), _) => {
+                self.previews.insert(load.0, picture);
+            }
+        }
+    }
+
+    pub fn retry_failed(&mut self) {
+        self.failed.clear();
+    }
+
+    fn place(&self) -> Rectangle {
+        let size = self.shown_size(self.zoom.scale) * self.scale;
+        let stage = self.stage * self.scale;
+        let (width, height) = (size.width.round().max(1.0), size.height.round().max(1.0));
+        Rectangle {
+            x: ((stage.width - width) / 2.0 + self.zoom.pan.x * self.scale).round(),
+            y: ((stage.height - height) / 2.0 + self.zoom.pan.y * self.scale).round(),
+            width,
+            height,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn drawn(&self) -> ((u32, u32), u8) {
+        let Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = self.frame().unwrap().handle
+        else {
+            panic!("not in pixels");
+        };
+        ((width, height), pixels[0])
+    }
+
+    fn frame(&self) -> Option<Frame> {
+        let picture = self.picture()?;
+        let key = (
+            key_of(self.item),
+            self.original.as_ref().map(|(edge, _)| *edge),
+            self.zoom,
+            self.zooming.is_some(),
+            self.stage,
+            self.scale,
+        );
+        let mut last = self.frame.borrow_mut();
+        if let Some((_, frame)) = last.as_ref().filter(|(drawn, _)| *drawn == key) {
+            return frame.clone();
+        }
+        let (place, stage) = (self.place(), self.stage * self.scale);
+        let filter = if self.zooming.is_some() {
+            FilterType::Bilinear
+        } else {
+            FilterType::CatmullRom
+        };
+        let frame = cut_out(&picture.0, place, place, stage, filter);
+        *last = Some((key, frame.clone()));
+        frame
+    }
+}
+
+pub fn cut_out(
+    picture: &RgbImage,
+    place: Rectangle,
+    part: Rectangle,
+    stage: Size,
+    filter: FilterType,
+) -> Option<Frame> {
+    let screen = Rectangle::with_size(Size::new(stage.width.floor(), stage.height.floor()));
+    let shown = part.intersection(&screen)?;
+    let (width, height) = (shown.width as usize, shown.height as usize);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row = width * 4;
+    let rows = height.div_ceil(BANDS);
+    let mut pixels = vec![0; row * height];
+    let is_drawn = thread::scope(|scope| {
+        let bands: Vec<_> = pixels
+            .chunks_mut(row * rows)
+            .enumerate()
+            .map(|(index, pixels)| {
+                let area = Rectangle {
+                    y: shown.y + (index * rows) as f32,
+                    height: (pixels.len() / row) as f32,
+                    ..shown
+                };
+                scope.spawn(move || draw_area(picture, place, area, filter, pixels))
+            })
+            .collect();
+        bands
+            .into_iter()
+            .all(|band| band.join().is_ok_and(|drawn| drawn.is_ok()))
+    });
+    is_drawn.then(|| Frame {
+        handle: Handle::from_rgba(width as u32, height as u32, pixels),
+        place: shown,
+    })
+}
+
+fn draw_area(
+    picture: &RgbImage,
+    place: Rectangle,
+    area: Rectangle,
+    filter: FilterType,
+    pixels: &mut [u8],
+) -> Result<(), String> {
+    let inside = |start: f32, length: f32, whole: f32, pixels: u32| {
+        let pixels = f64::from(pixels);
+        let scale = pixels / f64::from(whole);
+        let start = (f64::from(start) * scale).clamp(0.0, pixels);
+        (start, (f64::from(length) * scale).min(pixels - start))
+    };
+    let (x, width) = inside(area.x - place.x, area.width, place.width, picture.width());
+    let (y, height) = inside(
+        area.y - place.y,
+        area.height,
+        place.height,
+        picture.height(),
+    );
+    let crop = ResizeOptions::new().crop(x, y, width, height);
+    let size = (area.width as u32, area.height as u32);
+    let image = resized(picture, size, crop, filter)?;
+    let colors = image.as_chunks::<3>().0;
+    for (pixel, [r, g, b]) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(colors) {
+        *pixel = [*r, *g, *b, 255];
+    }
+    Ok(())
+}
+
+pub struct Stage<'a> {
+    pub viewer: &'a Viewer,
+    pub preview: Option<Handle>,
+    pub scale: f32,
+}
+
+struct State {
+    size: Size,
+    drag: Option<Drag>,
+    last_click: Option<Click>,
+    opened: Instant,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            size: Size::ZERO,
+            drag: None,
+            last_click: None,
+            opened: Instant::now(),
+        }
+    }
+}
+
+struct Drag {
+    finger: Option<touch::Finger>,
+    start: Point,
+    last: Point,
+    has_moved: bool,
+}
+
+impl Stage<'_> {
+    fn drag_to(&self, state: &mut State, point: Point, shell: &mut Shell<'_, Message>) {
+        let Some(drag) = state.drag.as_mut() else {
+            return;
+        };
+        drag.has_moved |= point.distance(drag.start) > DRAG_DISTANCE;
+        if drag.has_moved && self.viewer.is_zoomed() {
+            shell.publish(Message::PanBy(point - drag.last));
+        }
+        if drag.has_moved {
+            drag.last = point;
+        }
+    }
+
+    fn release(&self, state: &mut State, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        let Some(drag) = state.drag.take() else {
+            return;
+        };
+        let distance = drag.last - drag.start;
+        if !drag.has_moved {
+            let photo =
+                self.viewer.place() * (1.0 / self.scale) + (bounds.position() - Point::ORIGIN);
+            if !photo.contains(drag.start) && state.opened.elapsed() > DOUBLE_CLICK {
+                shell.publish(Message::CloseViewer);
+            }
+        } else if drag.finger.is_some()
+            && !self.viewer.is_zoomed()
+            && distance.x.abs() >= SWIPE_DISTANCE
+            && distance.x.abs() >= distance.y.abs() * 1.35
+        {
+            shell.publish(Message::Step(if distance.x < 0.0 { 1 } else { -1 }));
+        }
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Stage<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
+        let from_middle = |point: Point| point - bounds.center();
+        if let Event::Window(window::Event::RedrawRequested(now)) = event
+            && self.viewer.is_moving()
+        {
+            shell.publish(Message::Frame(*now));
+            shell.request_redraw();
+        }
+        match event {
+            Event::Window(window::Event::RedrawRequested(_)) if state.size != bounds.size() => {
+                state.size = bounds.size();
+                shell.publish(Message::StageResized(state.size));
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let Some(point) = cursor.position_over(bounds) else {
+                    return;
+                };
+                let distance = match *delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y * 60.0,
+                    mouse::ScrollDelta::Pixels { y, .. } => y,
+                };
+                let factor = (distance.clamp(-180.0, 180.0) * 0.0022).exp();
+                shell.publish(Message::ZoomBy(factor, from_middle(point)));
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let Some(point) = cursor.position_over(bounds) else {
+                    return;
+                };
+                let click = Click::new(point, mouse::Button::Left, state.last_click);
+                state.last_click = Some(click);
+                if click.kind() == click::Kind::Double {
+                    state.drag = None;
+                    shell.publish(Message::ToggleZoom(from_middle(point)));
+                } else {
+                    state.drag = Some(Drag {
+                        finger: None,
+                        start: point,
+                        last: point,
+                        has_moved: false,
+                    });
+                }
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                self.drag_to(state, *position, shell);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                self.release(state, bounds, shell);
+            }
+            Event::Touch(touch::Event::FingerPressed { id, position })
+                if bounds.contains(*position) && state.drag.is_none() =>
+            {
+                state.drag = Some(Drag {
+                    finger: Some(*id),
+                    start: *position,
+                    last: *position,
+                    has_moved: false,
+                });
+            }
+            Event::Touch(touch::Event::FingerMoved { id, position })
+                if state
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.finger == Some(*id)) =>
+            {
+                self.drag_to(state, *position, shell);
+            }
+            Event::Touch(touch::Event::FingerLifted { id, .. })
+                if state
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.finger == Some(*id)) =>
+            {
+                self.release(state, bounds, shell);
+            }
+            Event::Touch(touch::Event::FingerLost { .. }) => state.drag = None,
+            _ => {}
+        }
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let offset = bounds.position() - Point::ORIGIN;
+        let on_screen = |place: Rectangle| place * (1.0 / self.scale) + offset;
+        renderer.with_layer(bounds, |renderer| {
+            let background = renderer::Quad {
+                bounds,
+                ..renderer::Quad::default()
+            };
+            renderer.fill_quad(background, STAGE_COLOR);
+            let shown = match (self.viewer.frame(), &self.preview) {
+                (Some(frame), _) => Some(frame),
+                (None, Some(preview)) => Some(Frame {
+                    handle: preview.clone(),
+                    place: self.viewer.place(),
+                }),
+                (None, None) => None,
+            };
+            let (moved, last) = self.viewer.slide.as_ref().map_or((0.0, None), |slide| {
+                let whole = (bounds.width + SLIDE_GAP) * self.scale * slide.direction;
+                let moved = (whole * (1.0 - slide.motion.share())).round();
+                let last = slide.last.clone().map(|last| (last, moved - whole.round()));
+                (moved, last)
+            });
+            for (frame, moved) in shown.map(|shown| (shown, moved)).into_iter().chain(last) {
+                let image = Image {
+                    filter_method: FilterMethod::Linear,
+                    snap: true,
+                    ..Image::new(frame.handle)
+                };
+                let place = on_screen(frame.place + Vector::new(moved, 0.0));
+                renderer.draw_image(image, place, bounds);
+            }
+        });
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let is_dragging = tree.state.downcast_ref::<State>().drag.is_some();
+        match (self.viewer.is_zoomed(), is_dragging) {
+            (true, true) => mouse::Interaction::Grabbing,
+            (true, false) if cursor.is_over(layout.bounds()) => mouse::Interaction::Grab,
+            _ => mouse::Interaction::None,
+        }
+    }
+}
+
+impl<'a> From<Stage<'a>> for Element<'a, Message> {
+    fn from(stage: Stage<'a>) -> Self {
+        Element::new(stage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo(id: u64, width: u32, height: u32) -> TimelineItem {
+        TimelineItem {
+            id,
+            taken_at: 1,
+            mtime_ns: 1,
+            width,
+            height,
+            is_video: false,
+            duration_ms: None,
+        }
+    }
+
+    fn picture(width: u32, height: u32) -> Picture {
+        let colors = |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 7) as u8]);
+        Picture(Arc::new(RgbImage::from_fn(width, height, colors)))
+    }
+
+    fn viewer(item: TimelineItem) -> Viewer {
+        let mut viewer = Viewer::new(1, item, 1.0);
+        viewer.resize(Size::new(1000.0, 800.0), 1.0);
+        viewer
+    }
+
+    fn sizes(wanted: &[(TimelineItem, ThumbSize)]) -> Vec<(u64, ThumbSize)> {
+        wanted.iter().map(|(item, size)| (item.id, *size)).collect()
+    }
+
+    #[test]
+    fn zooming_keeps_the_spot_under_the_cursor() {
+        let mut viewer = viewer(photo(1, 6000, 4000));
+        viewer.zoom_to(3.0, Vector::ZERO);
+        let at = Vector::new(120.0, -90.0);
+        let spot = |zoom: Zoom| (at - zoom.pan) * (1.0 / zoom.scale);
+        let before = spot(viewer.zoom);
+        viewer.zoom_to(4.5, at);
+        let after = spot(viewer.zoom);
+        assert!((before.x - after.x).abs() < 0.01 && (before.y - after.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_double_click_zooms_step_by_step_around_the_same_spot() {
+        let mut viewer = viewer(photo(1, 6000, 4000));
+        let at = Vector::new(120.0, -90.0);
+        viewer.toggle_zoom(at);
+        assert!(viewer.is_zoomed() && viewer.zoom == FITTED);
+        let start = Instant::now();
+        let mut last = 0.0;
+        for ms in (0..=ZOOM_MS).step_by(8) {
+            viewer.tick(start + Duration::from_millis(ms));
+            let spot = (at - viewer.zoom.pan) * (1.0 / viewer.zoom.scale);
+            assert!((spot.x - at.x).abs() < 0.01 && (spot.y - at.y).abs() < 0.01);
+            assert!(viewer.zoom.scale > last);
+            last = viewer.zoom.scale;
+        }
+        assert_eq!(last, TOGGLED_ZOOM);
+        assert!(!viewer.is_moving());
+
+        viewer.zoom_smoothly(2.0, at);
+        viewer.zoom_smoothly(2.0, at);
+        assert_eq!(viewer.target().scale, HIGHEST_ZOOM);
+        viewer.zoom_to(1.5, at);
+        assert_eq!((viewer.zoom.scale, viewer.is_moving()), (1.5, false));
+    }
+
+    #[test]
+    fn turning_a_page_ends_after_its_time() {
+        let mut viewer = viewer(photo(1, 300, 200));
+        viewer.slide_to(2, photo(2, 300, 200));
+        let start = Instant::now();
+        viewer.tick(start);
+        assert!(viewer.is_moving());
+        viewer.tick(start + Duration::from_millis(SLIDE_MS));
+        assert!(!viewer.is_moving());
+    }
+
+    #[test]
+    fn a_photo_can_not_be_dragged_off_the_stage() {
+        let mut viewer = viewer(photo(1, 6000, 4000));
+        viewer.pan_by(Vector::new(500.0, 500.0));
+        assert_eq!(viewer.zoom.pan, Vector::ZERO);
+        viewer.zoom_to(2.0, Vector::ZERO);
+        viewer.pan_by(Vector::new(1e6, -1e6));
+        let place = viewer.place();
+        assert!(place.x.abs() <= 1.0 && place.width >= 1000.0);
+        assert!((place.y + place.height - 800.0).abs() <= 1.0);
+        viewer.zoom_to(0.0, Vector::ZERO);
+        assert_eq!(viewer.zoom, FITTED);
+    }
+
+    #[test]
+    fn small_photos_are_not_enlarged_at_first() {
+        let place = viewer(photo(1, 200, 100)).place();
+        assert_eq!((place.x, place.y), (400.0, 350.0));
+        assert_eq!((place.width, place.height), (200.0, 100.0));
+    }
+
+    #[test]
+    fn loads_the_neighbours_and_only_as_much_of_the_original_as_is_shown() {
+        let mut viewer = viewer(photo(1, 6000, 4000));
+        let neighbours = [Some(photo(2, 6000, 4000)), None];
+        let first = viewer.wanted(neighbours);
+        assert_eq!(sizes(&first), [(1, ThumbSize::Lg), (2, ThumbSize::Lg)]);
+
+        viewer.loaded(photo(1, 6000, 4000), ThumbSize::Lg, Ok(picture(1600, 1067)));
+        viewer.loaded(photo(2, 6000, 4000), ThumbSize::Lg, Ok(picture(1600, 1067)));
+        assert!(viewer.wanted(neighbours).is_empty());
+
+        for (zoom, edge) in [(2.0, 2048), (5.0, 5120), (6.0, 6000), (2.0, 2048)] {
+            viewer.zoom_to(zoom, Vector::ZERO);
+            let size = ThumbSize::Original(edge);
+            assert_eq!(sizes(&viewer.wanted(neighbours)), [(1, size)]);
+            viewer.loaded(photo(1, 6000, 4000), size, Ok(picture(edge, edge / 2)));
+            assert!(viewer.wanted(neighbours).is_empty());
+        }
+        viewer.zoom_to(1.0, Vector::ZERO);
+        assert!(viewer.wanted(neighbours).is_empty() && viewer.original.is_none());
+
+        viewer.show(2, photo(2, 6000, 4000));
+        assert_eq!(sizes(&viewer.wanted([None, None])), []);
+        assert_eq!(viewer.previews.len(), 1);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_loaded_is_tried_once() {
+        let (shown, next) = (photo(1, 6000, 4000), photo(2, 6000, 4000));
+        let mut viewer = viewer(shown);
+        viewer.loaded(next, ThumbSize::Lg, Err("broken".to_owned()));
+        let wanted = viewer.wanted([Some(next), None]);
+        assert_eq!(sizes(&wanted), [(1, ThumbSize::Lg)]);
+        viewer.show(2, next);
+        assert_eq!(viewer.error(), Some("broken"));
+        assert!(!viewer.is_loading());
+        viewer.retry_failed();
+        assert_eq!(sizes(&viewer.wanted([None, None])), [(2, ThumbSize::Lg)]);
+    }
+
+    #[test]
+    fn an_edited_photo_is_a_new_picture() {
+        let old = photo(1, 300, 200);
+        let mut viewer = viewer(old);
+        viewer.loaded(old, ThumbSize::Lg, Ok(picture(300, 200)));
+        let before = viewer.frame().unwrap().handle.id();
+        let edited = TimelineItem { mtime_ns: 2, ..old };
+        viewer.show(1, edited);
+        assert_eq!(sizes(&viewer.wanted([None, None])), [(1, ThumbSize::Lg)]);
+        viewer.loaded(edited, ThumbSize::Lg, Ok(picture(300, 200)));
+        assert_ne!(viewer.frame().unwrap().handle.id(), before);
+    }
+
+    #[test]
+    fn a_late_answer_for_another_photo_is_not_shown() {
+        let mut viewer = viewer(photo(1, 6000, 4000));
+        viewer.show(2, photo(2, 6000, 4000));
+        let size = ThumbSize::Original(2048);
+        viewer.loaded(photo(1, 6000, 4000), size, Ok(picture(60, 40)));
+        viewer.loaded(photo(1, 6000, 4000), ThumbSize::Lg, Err("gone".to_owned()));
+        assert!(viewer.picture().is_none() && viewer.error().is_none());
+        viewer.loaded(
+            photo(2, 6000, 4000),
+            ThumbSize::Lg,
+            Err("broken".to_owned()),
+        );
+        assert_eq!(viewer.error(), Some("broken"));
+    }
+
+    #[test]
+    fn only_the_visible_part_is_drawn_in_screen_pixels() {
+        let mut viewer = viewer(photo(1, 3000, 2000));
+        viewer.loaded(photo(1, 3000, 2000), ThumbSize::Lg, Ok(picture(3000, 2000)));
+        viewer.zoom_to(3.0, Vector::ZERO);
+        let frame = viewer.frame().unwrap();
+        assert_eq!(frame.place, Rectangle::with_size(Size::new(1000.0, 800.0)));
+        let Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = &frame.handle
+        else {
+            panic!("not in pixels");
+        };
+        assert_eq!((*width, *height), (1000, 800));
+        assert_eq!(pixels.len(), 1000 * 800 * 4);
+        let again = viewer.frame().unwrap();
+        assert_eq!(again.handle.id(), frame.handle.id());
+    }
+
+    #[test]
+    fn the_bands_of_a_photo_have_no_seams() {
+        let source = picture(611, 407);
+        for (scale, height) in [(0.37, 151), (1.0, 407), (2.63, 1070)] {
+            let size = Size::new((611.0 * scale as f32).floor(), height as f32);
+            let place = Rectangle::with_size(size);
+            let frame = cut_out(&source.0, place, place, size, FilterType::CatmullRom).unwrap();
+            let Handle::Rgba { pixels, .. } = &frame.handle else {
+                panic!("not in pixels");
+            };
+            let size = (size.width as u32, height);
+            let whole = resized(
+                &source.0,
+                size,
+                ResizeOptions::new(),
+                FilterType::CatmullRom,
+            );
+            let whole = whole.unwrap();
+            for (drawn, expected) in pixels.as_chunks::<4>().0.iter().zip(whole.pixels()) {
+                let is_same = |at: usize| drawn[at].abs_diff(expected.0[at]) <= 2;
+                assert!((0..3).all(is_same), "{drawn:?} {expected:?} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_photo_dragged_to_its_edge_is_cut_out_exactly() {
+        let source = picture(400, 300);
+        let place = Rectangle::new(Point::new(-300.0, -250.0), Size::new(400.0, 300.0));
+        let frame = cut_out(
+            &source.0,
+            place,
+            place,
+            Size::new(640.0, 480.0),
+            FilterType::CatmullRom,
+        )
+        .unwrap();
+        assert_eq!(frame.place, Rectangle::with_size(Size::new(100.0, 50.0)));
+        let Handle::Rgba { pixels, .. } = &frame.handle else {
+            panic!("not in pixels");
+        };
+        let [r, g, b] = source.0.get_pixel(300, 250).0;
+        assert_eq!(pixels[..4], [r, g, b, 255]);
+        let gone = Rectangle::new(Point::new(700.0, 0.0), Size::new(40.0, 30.0));
+        assert!(
+            cut_out(
+                &source.0,
+                gone,
+                gone,
+                Size::new(640.0, 480.0),
+                FilterType::CatmullRom
+            )
+            .is_none()
+        );
+    }
+}

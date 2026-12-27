@@ -1,0 +1,439 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use chrono::{Local, Offset, TimeZone};
+use exif::{Exif, Field as ExifField, In, Reader as ExifReader, Tag, Value as ExifValue};
+use serde_json::Value as Json;
+
+use super::command::run_command_with_timeout;
+use super::walk::FoundFile;
+use crate::db::{MediaItem, MediaKind, media_id};
+
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) fn build_item(root: &Path, file: &FoundFile) -> MediaItem {
+    let rel_path = file.rel_path.as_str();
+    let (folder, filename) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    let mut item = MediaItem {
+        id: media_id(rel_path),
+        rel_path: rel_path.to_owned(),
+        folder: folder.to_owned(),
+        filename: filename.to_owned(),
+        kind: file.kind,
+        size_bytes: file.size_bytes,
+        mtime_ns: file.mtime_ns,
+        taken_at: wall_clock_time(file.mtime_ns.div_euclid(1_000_000_000)),
+        width: 0,
+        height: 0,
+        orientation: 1,
+        camera_make: None,
+        camera_model: None,
+        lens_model: None,
+        focal_length: None,
+        aperture: None,
+        exposure: None,
+        iso: None,
+        duration_ms: None,
+        blur_hex: None,
+    };
+
+    let path = root.join(rel_path);
+    match file.kind {
+        MediaKind::Photo => enrich_photo(&mut item, &path),
+        MediaKind::Video => {
+            if let Some(probe) = ffprobe(&path) {
+                apply_probe(&mut item, &probe);
+            }
+        }
+    }
+    if item.width == 0 && File::open(&path).is_err() {
+        item.mtime_ns = 0;
+    }
+    item
+}
+
+fn wall_clock_time(unix_seconds: i64) -> i64 {
+    let moment = Local.timestamp_opt(unix_seconds, 0).single();
+    unix_seconds
+        + moment.map_or(0, |moment| {
+            i64::from(moment.offset().fix().local_minus_utc())
+        })
+}
+
+fn enrich_photo(item: &mut MediaItem, path: &Path) {
+    if let Some(exif) = read_exif(path) {
+        apply_exif(item, &exif);
+    }
+
+    let (mut width, mut height) = probe_dimensions(path);
+    if item.orientation >= 5 {
+        // Orientations 5..=8 are rotated by 90 degrees, so the stored
+        // dimensions describe the sideways image: swap for display aspect.
+        std::mem::swap(&mut width, &mut height);
+    }
+    item.width = width;
+    item.height = height;
+}
+
+fn probe_dimensions(path: &Path) -> (u32, u32) {
+    if let Ok(size) = imagesize::size(path) {
+        return (
+            u32::try_from(size.width).unwrap_or(u32::MAX),
+            u32::try_from(size.height).unwrap_or(u32::MAX),
+        );
+    }
+    image::image_dimensions(path).unwrap_or((0, 0))
+}
+
+fn read_exif(path: &Path) -> Option<Exif> {
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    ExifReader::new().read_from_container(&mut reader).ok()
+}
+
+fn apply_exif(item: &mut MediaItem, exif: &Exif) {
+    let field = |tag| exif.get_field(tag, In::PRIMARY);
+    let text = |tag| field(tag).map(ascii_field).filter(|text| !text.is_empty());
+    let number = |tag| field(tag).and_then(|field| rational_value(&field.value));
+
+    if let Some(ExifValue::Short(items)) = field(Tag::Orientation).map(|field| &field.value)
+        && let Some(orientation) = items.first()
+    {
+        item.orientation = (*orientation).clamp(1, 8);
+    }
+
+    let taken_at = [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime]
+        .into_iter()
+        .find_map(|tag| exif_datetime_to_unix(&ascii_field(field(tag)?)));
+    if let Some(taken_at) = taken_at {
+        item.taken_at = taken_at;
+    }
+
+    item.camera_make = text(Tag::Make);
+    item.camera_model = text(Tag::Model);
+    item.lens_model = text(Tag::LensModel);
+    item.focal_length =
+        number(Tag::FocalLength).map(|value| format!("{} mm", fmt_decimal(value, 1)));
+    item.aperture = number(Tag::FNumber)
+        .filter(|value| *value > 0.0)
+        .map(|value| format!("f/{}", fmt_decimal(value, 1)));
+    item.exposure = number(Tag::ExposureTime)
+        .filter(|value| *value > 0.0)
+        .map(|value| {
+            if value >= 1.0 {
+                format!("{} s", fmt_decimal(value, 2))
+            } else {
+                format!("1/{} s", (1.0 / value).round() as u64)
+            }
+        });
+    item.iso = field(Tag::PhotographicSensitivity).and_then(|field| match &field.value {
+        ExifValue::Short(items) => items.first().map(|value| u32::from(*value)),
+        ExifValue::Long(items) => items.first().copied(),
+        _ => None,
+    });
+}
+
+fn ascii_field(field: &ExifField) -> String {
+    match &field.value {
+        ExifValue::Ascii(parts) => {
+            let bytes: Vec<u8> = parts.iter().flatten().copied().collect();
+            String::from_utf8_lossy(&bytes)
+                .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+                .to_owned()
+        }
+        // Numeric EXIF values are rendered relative to their own tag.
+        other => other
+            .display_as(field.tag)
+            .to_string()
+            .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+            .to_owned(),
+    }
+}
+
+fn rational_value(value: &ExifValue) -> Option<f64> {
+    match value {
+        ExifValue::Rational(items) => items
+            .first()
+            .filter(|item| item.denom != 0)
+            .map(|item| item.to_f64()),
+        ExifValue::SRational(items) => items
+            .first()
+            .filter(|item| item.denom != 0)
+            .map(|item| item.to_f64()),
+        ExifValue::Short(items) => items.first().map(|item| f64::from(*item)),
+        ExifValue::Long(items) => items.first().map(|item| f64::from(*item)),
+        _ => None,
+    }
+}
+
+fn fmt_decimal(value: f64, decimals: usize) -> String {
+    let formatted = format!("{value:.decimals$}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Convert an EXIF `"YYYY:MM:DD HH:MM:SS"` timestamp to a Unix timestamp.
+///
+/// Interpreted as UTC; the EXIF specification does not carry a time zone.
+fn exif_datetime_to_unix(raw: &str) -> Option<i64> {
+    let parts: Vec<i64> = raw
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<i64>().ok())
+        .collect();
+    if parts.len() < 3 {
+        return None;
+    }
+
+    let year = parts[0];
+    let month = parts[1];
+    let day = parts[2];
+    let hour = parts.get(3).copied().unwrap_or(0);
+    let minute = parts.get(4).copied().unwrap_or(0);
+    let second = parts.get(5).copied().unwrap_or(0);
+
+    if !(1900..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    (seconds > 0).then_some(seconds)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn apply_probe(item: &mut MediaItem, probe: &Json) {
+    let is_cover = |stream: &Json| stream["disposition"]["attached_pic"] == 1;
+    let video = probe["streams"].as_array().and_then(|streams| {
+        streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video" && !is_cover(stream))
+    });
+    if let Some(video) = video {
+        let (mut width, mut height) = (json_u32(&video["width"]), json_u32(&video["height"]));
+        if is_sideways(video) {
+            std::mem::swap(&mut width, &mut height);
+        }
+        if width > 0 && height > 0 {
+            (item.width, item.height) = (width, height);
+        }
+        item.duration_ms = json_millis(&video["duration"]);
+    }
+    item.duration_ms = item
+        .duration_ms
+        .or_else(|| json_millis(&probe["format"]["duration"]));
+}
+
+fn is_sideways(video: &Json) -> bool {
+    let rotation = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_f64()));
+    rotation.is_some_and(|degrees| degrees.abs() % 180.0 == 90.0)
+}
+
+fn ffprobe(path: &Path) -> Option<Json> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path);
+
+    let output = run_command_with_timeout(cmd, FFPROBE_TIMEOUT).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn json_u32(value: &Json) -> u32 {
+    value
+        .as_u64()
+        .map_or(0, |value| u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn json_millis(value: &Json) -> Option<u64> {
+    let seconds = match value {
+        Json::Number(number) => number.as_f64()?,
+        Json::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some((seconds * 1000.0).round() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use exif::experimental::Writer;
+    use exif::{Field, Rational};
+    use serde_json::json;
+
+    use super::*;
+
+    fn blank_item(kind: MediaKind) -> MediaItem {
+        let file = FoundFile {
+            rel_path: "trips/missing.file".to_owned(),
+            kind,
+            size_bytes: 5,
+            mtime_ns: -1,
+        };
+        build_item(Path::new("/nonexistent"), &file)
+    }
+
+    fn with_exif(fields: &[(Tag, ExifValue)]) -> MediaItem {
+        let fields: Vec<Field> = fields
+            .iter()
+            .map(|(tag, value)| Field {
+                tag: *tag,
+                ifd_num: In::PRIMARY,
+                value: value.clone(),
+            })
+            .collect();
+        let mut writer = Writer::new();
+        fields.iter().for_each(|field| writer.push_field(field));
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        writer.write(&mut tiff, false).expect("write exif");
+        let exif = ExifReader::new().read_raw(tiff.into_inner());
+        let mut item = blank_item(MediaKind::Photo);
+        apply_exif(&mut item, &exif.expect("read exif"));
+        item
+    }
+
+    fn ascii(text: &str) -> ExifValue {
+        ExifValue::Ascii(vec![text.as_bytes().to_vec()])
+    }
+
+    fn rational(num: u32, denom: u32) -> ExifValue {
+        ExifValue::Rational(vec![Rational { num, denom }])
+    }
+
+    #[test]
+    fn unreadable_files_keep_what_stat_tells() {
+        let item = blank_item(MediaKind::Photo);
+        assert_eq!((item.folder.as_str(), item.size_bytes), ("trips", 5));
+        assert_eq!((item.width, item.height, item.orientation), (0, 0, 1));
+        assert_eq!(
+            item.taken_at,
+            wall_clock_time(-1),
+            "rounded down, also before 1970"
+        );
+    }
+
+    #[test]
+    fn exif_fields_fill_the_item() {
+        let item = with_exif(&[
+            (Tag::Orientation, ExifValue::Short(vec![6])),
+            (Tag::DateTime, ascii("2025:01:01 00:00:00")),
+            (Tag::DateTimeOriginal, ascii("2024:05:17 10:11:12")),
+            (Tag::Make, ascii("Google\0\0")),
+            (Tag::Model, ascii(" Pixel 9 Pro ")),
+            (Tag::LensModel, ascii("   ")),
+            (Tag::FocalLength, rational(690, 100)),
+            (Tag::FNumber, rational(168, 100)),
+            (Tag::ExposureTime, rational(1, 250)),
+            (Tag::PhotographicSensitivity, ExifValue::Short(vec![400])),
+        ]);
+        assert_eq!(item.orientation, 6);
+        assert_eq!(item.taken_at, 1_715_940_672);
+        assert_eq!(item.camera_make.as_deref(), Some("Google"));
+        assert_eq!(item.camera_model.as_deref(), Some("Pixel 9 Pro"));
+        assert_eq!(item.lens_model, None);
+        assert_eq!(item.focal_length.as_deref(), Some("6.9 mm"));
+        assert_eq!(item.aperture.as_deref(), Some("f/1.7"));
+        assert_eq!(item.exposure.as_deref(), Some("1/250 s"));
+        assert_eq!(item.iso, Some(400));
+    }
+
+    #[test]
+    fn broken_exif_fields_are_skipped() {
+        let item = with_exif(&[
+            (Tag::Orientation, ExifValue::Short(vec![99])),
+            (Tag::DateTimeOriginal, ascii("0000:00:00 00:00:00")),
+            (Tag::DateTime, ascii("2024:05:17 10:11:12")),
+            (Tag::FocalLength, rational(5, 0)),
+            (Tag::FNumber, rational(0, 1)),
+            (Tag::ExposureTime, rational(2, 1)),
+        ]);
+        assert_eq!(item.orientation, 8);
+        assert_eq!(item.taken_at, 1_715_940_672, "the next valid date is used");
+        assert_eq!((item.focal_length, item.aperture), (None, None));
+        assert_eq!(item.exposure.as_deref(), Some("2 s"));
+    }
+
+    fn with_probe(probe: Json) -> (u32, u32, Option<u64>) {
+        let mut item = blank_item(MediaKind::Video);
+        apply_probe(&mut item, &probe);
+        (item.width, item.height, item.duration_ms)
+    }
+
+    #[test]
+    fn video_streams_give_display_size_and_duration() {
+        let cover = json!({
+            "codec_type": "video", "width": 300, "height": 300,
+            "disposition": { "attached_pic": 1 }
+        });
+        let sound = json!({ "codec_type": "audio", "duration": "9.0" });
+        let video = json!({
+            "codec_type": "video", "width": 1920, "height": 1080, "duration": "2.5"
+        });
+        let mut portrait = video.clone();
+        portrait["side_data_list"] = json!([{ "rotation": -90 }]);
+        let mut upside_down = video.clone();
+        upside_down["side_data_list"] = json!([{ "rotation": 180 }]);
+
+        let streams = |video: Json| json!({ "streams": [cover, sound, video] });
+        assert_eq!(with_probe(streams(video)), (1920, 1080, Some(2500)));
+        assert_eq!(with_probe(streams(portrait)), (1080, 1920, Some(2500)));
+        assert_eq!(with_probe(streams(upside_down)), (1920, 1080, Some(2500)));
+
+        let container = json!({ "streams": [cover], "format": { "duration": "61.0" } });
+        assert_eq!(with_probe(container), (0, 0, Some(61_000)));
+        assert_eq!(with_probe(json!({})), (0, 0, None));
+    }
+
+    #[test]
+    fn parses_exif_datetimes() {
+        // 2024-05-17T10:11:12Z
+        assert_eq!(
+            exif_datetime_to_unix("2024:05:17 10:11:12"),
+            Some(1_715_940_672)
+        );
+        assert_eq!(exif_datetime_to_unix("1970:01:01 00:00:00"), None);
+        assert_eq!(exif_datetime_to_unix("garbage"), None);
+    }
+
+    #[test]
+    fn formats_exif_numbers() {
+        assert_eq!(fmt_decimal(35.0, 1), "35");
+        assert_eq!(fmt_decimal(1.8, 1), "1.8");
+        assert_eq!(fmt_decimal(2.0, 2), "2");
+    }
+}

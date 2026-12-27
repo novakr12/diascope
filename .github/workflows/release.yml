@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Diascope version to release, the same as in Cargo.toml"
+        type: string
+        required: true
+      publish:
+        description: "Create GitHub release"
+        type: boolean
+        default: false
+        required: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the version with Cargo.toml
+        id: meta
+        env:
+          VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+        run: |
+          version="${VERSION#v}"
+          cargo_version="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "$version" != "$cargo_version" ] || [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version '$version' does not match Cargo.toml version '$cargo_version'" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  packages:
+    name: Tests and packages
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+    with:
+      upload_packages: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, packages]
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-packages"
+          path: release
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: release
+        run: |
+          ls ./*.deb ./*.tar.gz ./*-portable.zip ./*-setup.exe
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "Diascope ${VERSION}"
+          else
+            extra_args=(--generate-notes)
+            if [ "$EVENT_NAME" = "push" ]; then
+              extra_args+=(--verify-tag)
+            else
+              extra_args+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$TAG" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              "${extra_args[@]}" \
+              --title "Diascope ${VERSION}"
+          fi
+
+  aur:
+    name: Publish to AUR
+    needs: [meta, publish]
+    if: ${{ (github.event_name == 'push' || inputs.publish == true) && vars.AUR_PUBLISH == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update and push AUR PKGBUILD
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes"
+          git config --global user.name "novakr12"
+          git config --global user.email "novakr12@users.noreply.github.com"
+          bash packaging/aur/update-aur.sh "$VERSION" --push
+
+  copr:
+    name: Trigger Fedora COPR build
+    needs: [meta, publish]
+    if: ${{ (github.event_name == 'push' || inputs.publish == true) && vars.COPR_PROJECT != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install copr-cli and trigger rebuild
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: ${{ vars.COPR_PROJECT }}
+        run: |
+          sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
+          sudo apt-get update && sudo apt-get install -y pipx
+          pipx install copr-cli
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p ~/.config
+          chmod 700 ~/.config
+          printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
+          chmod 600 ~/.config/copr
+          copr-cli build-package "$COPR_PROJECT" --name diascope --nowait

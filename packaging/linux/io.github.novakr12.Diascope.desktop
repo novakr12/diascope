@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Diascope
+Comment=Private, folder-native photo and video gallery
+Exec=diascope
+Icon=io.github.novakr12.Diascope
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+StartupNotify=true
+StartupWMClass=io.github.novakr12.Diascope
+Keywords=photo;video;gallery;timeline;viewer;album;

@@ -1,0 +1,55 @@
+pkgname=diascope
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Private, folder-native photo and video gallery'
+arch=('x86_64' 'aarch64')
+url='https://github.com/novakr12/diascope'
+license=('AGPL-3.0-or-later')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'ffmpeg: video thumbnails'
+  'xdg-utils: open videos in your video player'
+  'xdg-desktop-portal: choose a folder with the dialog of your desktop'
+  'kdialog: choose a folder without a desktop portal'
+  'zenity: choose a folder without a desktop portal'
+)
+makedepends=('cargo')
+options=('!debug' '!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/diascope \
+    "$pkgdir/usr/bin/diascope"
+  install -Dm644 packaging/linux/io.github.novakr12.Diascope.desktop \
+    "$pkgdir/usr/share/applications/io.github.novakr12.Diascope.desktop"
+  install -Dm644 packaging/linux/io.github.novakr12.Diascope.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.novakr12.Diascope.metainfo.xml"
+  install -Dm644 web/icon.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Diascope.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

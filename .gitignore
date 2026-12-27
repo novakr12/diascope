@@ -1,0 +1,8 @@
+/target
+/dist/
+__pycache__/
+node_modules/
+/tests/ui/playwright-report/
+/tests/ui/test-results/
+*.sqlite*
+.DS_Store

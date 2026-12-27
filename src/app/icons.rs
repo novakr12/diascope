@@ -6,7 +6,7 @@ use iced::advanced::widget::Tree;
 use iced::advanced::{Layout, Widget, layout, renderer};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 use resvg::tiny_skia::Pixmap;
-use resvg::usvg::{Options, Transform, Tree as Svg};
+use resvg::usvg::{Options, Resolvers, Transform, Tree as Svg};
 
 const WINDOW_ICON: &str = include_str!("../../web/icon.svg");
 const WINDOW_ICON_SIZE: u32 = 64;
@@ -106,7 +106,7 @@ impl Icon {
 }
 
 fn rasterize(svg: &str, pixels: u32) -> Option<Pixmap> {
-    let svg = Svg::from_str(svg, &Options::default()).ok()?;
+    let svg = Svg::from_str(svg, &Options::default(), &Resolvers::default()).ok()?;
     let mut picture = Pixmap::new(pixels, pixels)?;
     let scale = pixels as f32 / svg.size().width();
     resvg::render(

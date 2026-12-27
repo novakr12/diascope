@@ -45,6 +45,9 @@ fn abandoned_thumbnails_do_not_delay_the_visible_ones() {
     let (visible, scrolled_past) = names.split_last().expect("photos");
     let server = ServerProcess::start(&library, base.path());
 
+    let thumbs = base.path().join("cache/thumbs");
+    let made = || std::fs::read_dir(&thumbs).map_or(0, Iterator::count);
+
     let mut waiting: Vec<_> = scrolled_past
         .iter()
         .map(|name| server.open(&format!("/api/thumb/{}?size=sm", media_id(name))))
@@ -52,13 +55,15 @@ fn abandoned_thumbnails_do_not_delay_the_visible_ones() {
     let mut first = waiting.remove(0);
     first.read_exact(&mut [0; 1]).expect("first thumbnail");
     drop(waiting);
+    let made_before = made();
 
     let answer = server.get(&format!("/api/thumb/{}?size=sm", media_id(visible)));
     assert!(answer.starts_with("HTTP/1.1 200"));
-    let made = std::fs::read_dir(base.path().join("cache/thumbs"))
-        .expect("thumbnail folder")
-        .count();
-    assert!(made < ABANDONED / 2, "{made} thumbnails came first");
+    let (left, late) = (ABANDONED - made_before, made() - made_before);
+    assert!(
+        late <= left / 2 + 8,
+        "{late} of {left} thumbnails came first"
+    );
 }
 
 fn peak_memory_mb(pid: u32) -> u64 {

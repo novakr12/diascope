@@ -1,3 +1,4 @@
+mod appearance;
 mod dialogs;
 mod flight;
 mod folders;
@@ -237,10 +238,12 @@ impl App {
         } else {
             Task::none()
         };
-        (
-            app,
-            Task::batch([share, system::theme().map(Message::SystemTheme)]),
-        )
+        let theme = if cfg!(target_os = "linux") {
+            Task::none()
+        } else {
+            system::theme().map(Message::SystemTheme)
+        };
+        (app, Task::batch([share, theme]))
     }
 
     fn palette(&self) -> Palette {
@@ -973,7 +976,7 @@ impl App {
         };
         Subscription::batch([
             Subscription::run_with(scans, scan_messages),
-            system::theme_changes().map(Message::SystemTheme),
+            appearance::changes().map(Message::SystemTheme),
             event::listen_with(|event, status, id| match event {
                 Event::Window(window::Event::Opened { size, .. }) => {
                     Some(Message::WindowOpened(id, size))
@@ -1066,8 +1069,13 @@ pub fn run(runtime: &runtime::Runtime, config: &Config) -> Result<(), String> {
     let _runtime = runtime.enter();
     let served = AppState::open(config)?;
     let shares = config.share_lan;
+    let system_theme = runtime.block_on(appearance::at_start());
     iced::application(
-        move || App::new(served.clone(), shares),
+        move || {
+            let (mut app, start) = App::new(served.clone(), shares);
+            app.system_theme = system_theme;
+            (app, start)
+        },
         App::update,
         App::view,
     )

@@ -83,26 +83,31 @@ const WINDOW: Size = Size::new(900.0, 700.0);
 
 async fn run_all(app: &mut App, first: Task<Message>) -> usize {
     let (tx, mut messages) = tokio::sync::mpsc::unbounded_channel();
-    let spawn = |task: Task<Message>| {
-        let tx = tx.clone();
-        let Some(mut actions) = iced_test::runtime::task::into_stream(task) else {
-            return;
-        };
-        tokio::spawn(async move {
-            while let Some(action) = actions.next().await {
-                if let iced_test::runtime::Action::Output(message) = action {
-                    let _ = tx.send(message);
-                }
-            }
-        });
-    };
-    spawn(first);
+    let mut running = tokio::task::JoinSet::new();
+    let mut waiting = vec![first];
     let mut pictures = 0;
-    let quiet = Duration::from_millis(400);
-    while let Ok(Some(message)) = tokio::time::timeout(quiet, messages.recv()).await {
-        pictures += usize::from(matches!(message, Message::PictureLoaded(..)));
-        assert!(pictures < 20, "pictures are loaded again and again");
-        spawn(app.update(message));
+    loop {
+        for task in waiting.drain(..) {
+            let tx = tx.clone();
+            let Some(mut actions) = iced_test::runtime::task::into_stream(task) else {
+                continue;
+            };
+            running.spawn(async move {
+                while let Some(action) = actions.next().await {
+                    if let iced_test::runtime::Action::Output(message) = action {
+                        let _ = tx.send(message);
+                    }
+                }
+            });
+        }
+        if running.join_next().await.is_none() {
+            break;
+        }
+        while let Ok(message) = messages.try_recv() {
+            pictures += usize::from(matches!(message, Message::PictureLoaded(..)));
+            assert!(pictures < 20, "pictures are loaded again and again");
+            waiting.push(app.update(message));
+        }
     }
     pictures
 }

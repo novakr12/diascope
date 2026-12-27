@@ -981,6 +981,11 @@ body.nav-collapsed .content {
   place-items: center;
   overflow: hidden;
   padding: 0;
+  container-type: size;
+}
+
+.lightbox:focus {
+  outline: none;
 }
 
 /* FLIP zoom-in / zoom-out: transform only, so both run on the compositor.
@@ -1005,6 +1010,12 @@ body.nav-collapsed .content {
 .lb-img {
   user-select: none;
   -webkit-user-drag: none;
+}
+
+/* As large as the photo itself, also while only its preview is loaded. */
+.lb-img.is-measured {
+  width: min(100cqw, var(--width) * 1px, 100cqh * var(--width) / var(--height));
+  aspect-ratio: var(--width) / var(--height);
 }
 
 .lb-video {

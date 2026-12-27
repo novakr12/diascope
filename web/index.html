@@ -7,7 +7,7 @@
   <meta name="description" content="Diascope — a private, folder-native photo and video gallery." />
   <meta name="color-scheme" content="dark light" />
   <meta name="theme-color" content="#0e0e10" />
-  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="manifest" crossorigin="use-credentials" href="manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="apple-touch-icon" href="icon.svg" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -150,7 +150,7 @@
     </div>
   </main>
 
-  <div class="lightbox" id="lightbox" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-label="Media viewer">
+  <div class="lightbox" id="lightbox" tabindex="-1" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-label="Media viewer">
     <div class="lb-bar">
       <div class="lb-meta">
         <span class="lb-name" id="lb-name"></span>

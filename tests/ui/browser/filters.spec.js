@@ -40,6 +40,19 @@ test.describe('a mixed library', () => {
     await expect(page.locator('#search-input')).toHaveValue('');
   });
 
+  test('empty search during a scan says so too', async ({ gallery, page }) => {
+    const scan = { root: '/photos', version: '1', scanning: true, total_photos: 6, total_videos: 2 };
+    await page.route('**/api/status', (route) => route.fulfill({ json: scan }));
+    await page.route('**/api/events', (route) => route.fulfill({
+      contentType: 'text/event-stream', body: `event: scan\ndata: ${JSON.stringify(scan)}\n\n`
+    }));
+    await page.reload();
+    await expect(gallery.tiles.first()).toBeVisible();
+    await expect(page.locator('#rescan-label')).toHaveText('Scanning…');
+    await page.locator('#search-input').fill('nothing');
+    await expect(page.locator('#state-title')).toHaveText('No matches');
+  });
+
   test('kind buttons filter by type', async ({ gallery, page }) => {
     const videos = page.locator('#kind-filter [data-kind="video"]');
     const photos = page.locator('#kind-filter [data-kind="photo"]');

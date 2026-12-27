@@ -13,7 +13,10 @@ const DEFAULT_LIMIT: usize = 120;
 /// Upper bound accepted for `limit`.
 const MAX_LIMIT: usize = 500;
 
-pub(super) async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+pub(super) async fn status(
+    State(state): State<AppState>,
+    shared: Option<axum::Extension<super::guard::Shared>>,
+) -> Result<Json<Value>, ApiError> {
     let library = state.library();
     let stats = library.stats().await?;
 
@@ -24,6 +27,7 @@ pub(super) async fn status(State(state): State<AppState>) -> Result<Json<Value>,
         "total_photos": stats.total_photos,
         "total_videos": stats.total_videos,
         "total_bytes": stats.total_bytes,
+        "shared": shared.is_some(),
     })))
 }
 

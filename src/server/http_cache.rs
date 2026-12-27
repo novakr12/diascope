@@ -1,7 +1,7 @@
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-pub(super) const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+pub(super) const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 pub(super) const REVALIDATE: &str = "no-cache";
 
 pub(super) fn is_current(headers: &HeaderMap, etag: &str) -> bool {

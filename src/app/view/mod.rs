@@ -27,7 +27,7 @@ use super::{App, Load, Message, format};
 
 const COMPACT_WINDOW: f32 = 900.0;
 pub const PHOTO_BAR: f32 = 56.0;
-const QR_CODE_SIZE: usize = 200;
+const QR_CODE_SIZE: usize = 212;
 const QUIET_ZONE: usize = 4;
 const TIP_DELAY: Duration = Duration::from_millis(400);
 

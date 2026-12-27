@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fast_image_resize::images::{TypedImage, TypedImageRef};
 use fast_image_resize::pixels::{U8, U8x3};
@@ -17,27 +18,62 @@ use super::ThumbSize;
 
 const MAX_DECODE_BYTES: u64 = 2 << 30;
 const MAX_PIXELS: u64 = 500_000_000;
+const HEIF_TIMEOUT: Duration = Duration::from_secs(30);
+const HEIF_BYTES_PER_PIXEL: u64 = 6;
 
 pub(super) struct Photo {
     path: PathBuf,
     size: ThumbSize,
     target: (u32, u32),
     scaled: bool,
+    heif: bool,
     pub cost: u64,
+}
+
+pub(crate) fn is_heif(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    extension.is_some_and(|extension| {
+        ["heic", "heif", "avif"]
+            .iter()
+            .any(|heif| extension.eq_ignore_ascii_case(heif))
+    })
 }
 
 impl Photo {
     pub fn open(path: PathBuf, size: ThumbSize) -> Result<Self, String> {
+        if is_heif(&path) {
+            return Self::open_heif(path, size);
+        }
         match open_scaled(&path, size) {
             Some(jpeg) if jpeg.cost <= MAX_DECODE_BYTES => Ok(Self {
                 path,
                 size,
                 target: fit(jpeg.dimensions, size),
                 scaled: true,
+                heif: false,
                 cost: jpeg.cost,
             }),
             _ => Self::open_unscaled(path, size),
         }
+    }
+
+    fn open_heif(path: PathBuf, size: ThumbSize) -> Result<Self, String> {
+        let found = imagesize::size(&path).map_err(|err| cannot_decode(&path, err))?;
+        let edge = |edge: usize| u32::try_from(edge).unwrap_or(u32::MAX);
+        let (width, height) = (edge(found.width), edge(found.height));
+        let cost = pixels(width, height).saturating_mul(HEIF_BYTES_PER_PIXEL);
+        if cost > MAX_DECODE_BYTES || pixels(width, height) > MAX_PIXELS {
+            let reason = format!("{width}x{height} is too large");
+            return Err(cannot_decode(&path, reason));
+        }
+        Ok(Self {
+            path,
+            size,
+            target: fit((width, height), size),
+            scaled: false,
+            heif: true,
+            cost,
+        })
     }
 
     fn open_unscaled(path: PathBuf, size: ThumbSize) -> Result<Self, String> {
@@ -55,6 +91,7 @@ impl Photo {
             size,
             target: fit((width, height), size),
             scaled: false,
+            heif: false,
             cost,
         })
     }
@@ -74,7 +111,9 @@ impl Photo {
     }
 
     pub fn upright(&self, orientation: u16) -> Result<DynamicImage, String> {
-        let image = if self.scaled {
+        let image = if self.heif {
+            super::heif::decode(&self.path, HEIF_TIMEOUT)?
+        } else if self.scaled {
             self.decode_scaled()?
         } else {
             reader(&self.path)?

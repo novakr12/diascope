@@ -6,6 +6,8 @@ use std::time::Duration;
 use super::ThumbSize;
 use crate::scanner::run_command_with_timeout;
 
+pub const SQUARE_PIXELS: &str = "scale=iw*sar:ih,setsar=1";
+
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) fn frame(source: &Path, size: ThumbSize) -> io::Result<Option<Vec<u8>>> {
@@ -26,7 +28,7 @@ pub(super) fn frame(source: &Path, size: ThumbSize) -> io::Result<Option<Vec<u8>
         .arg(source)
         .args(["-frames:v", "1", "-vf"])
         .arg(format!(
-            "scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
+            "{SQUARE_PIXELS},scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
         ))
         .args([
             "-q:v",

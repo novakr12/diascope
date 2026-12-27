@@ -1,13 +1,15 @@
 use diascope::db::{FolderEntry, MediaItem, MediaKind};
+use diascope::share::ShareSession;
 use diascope::thumbs::ThumbSize;
 use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
 use iced::widget::Id;
 use iced::{Event, Size, touch};
 use iced_test::Simulator;
 use iced_test::simulator::click;
 
 use super::*;
-use crate::app::tests::TestApp;
+use crate::app::tests::{TestApp, answer};
 use crate::app::{SEARCH_INPUT, ShareLink};
 
 const LARGE: Size = Size::new(1280.0, 820.0);
@@ -57,6 +59,14 @@ fn fail(app: &mut App, reason: &str) {
 
 fn shows(app: &App, text: &str) -> bool {
     ui(app).find(text).is_ok()
+}
+
+fn session() -> ShareSession {
+    ShareSession {
+        port: 8420,
+        token: "0123".to_owned(),
+        cert: "4567".to_owned(),
+    }
 }
 
 fn folder(path: &str, name: &str, count: usize) -> FolderEntry {
@@ -224,11 +234,10 @@ async fn the_share_panel_switches_sharing_and_closes_on_a_click_outside() {
         app.share.is_busy = true;
         assert!(clicked_at(&app, switch, 86.0).is_empty());
 
-        app.share.port = Some(8420);
-        assert!(shows(
-            &app,
-            "Listening on port 8420, no LAN or Tailscale address found."
-        ));
+        app.share.session = Some(session());
+        let link = "http://ADDRESS:8420/open#token=0123&cert=4567";
+        let nothing = "No LAN or Tailscale address was found. Put this computer's address in";
+        assert!(shows(&app, &format!("{nothing} {link}")));
     }
 }
 
@@ -236,16 +245,17 @@ async fn the_share_panel_switches_sharing_and_closes_on_a_click_outside() {
 async fn a_shared_link_can_be_copied() {
     let mut app = TestApp::with_photos(LARGE);
     app.share.is_open = true;
-    app.share.port = Some(8420);
+    app.share.session = Some(session());
     app.share.links = vec![ShareLink {
         label: "Tailscale",
-        url: LINK.to_owned(),
+        display_url: LINK.to_owned(),
+        url: format!("{LINK}/?token=0123"),
         qr: qr_code(LINK),
     }];
     assert!(shows(&app, "Tailscale"));
     assert_eq!(
         clicked(&app, LINK),
-        [format!("Copy({LINK:?}, \"Link copied\")")]
+        [format!("Copy(\"{LINK}/?token=0123\", \"Link copied\")")]
     );
 }
 
@@ -273,17 +283,42 @@ async fn the_viewer_has_a_button_for_everything() {
 }
 
 #[tokio::test]
+async fn a_video_listens_to_the_keys_the_hints_name() {
+    let mut app = TestApp::viewing(SMALL, 2);
+    let mut press = |key: Key| {
+        let _ = app.update(Message::Key(key, Modifiers::empty()));
+        let video = app.video.as_mut().unwrap();
+        video.set_source("missing.mp4".into());
+        (video.is_playing, video.is_muted)
+    };
+    assert_eq!(press(Key::Character("m".into())), (false, true));
+    assert_eq!(press(Key::Named(Named::Space)), (true, true));
+    assert_eq!(press(Key::Named(Named::Space)), (false, true));
+    assert_eq!(press(Key::Named(Named::Space)), (true, true));
+    assert_eq!(press(Key::Named(Named::Enter)), (false, true));
+}
+
+#[tokio::test]
+async fn a_video_that_disappears_stops() {
+    let mut app = TestApp::viewing(SMALL, 2);
+    assert!(app.video.is_some());
+    answer(&mut app, Vec::new());
+    assert!(app.viewer.is_none() && app.video.is_none());
+}
+
+#[tokio::test]
 async fn a_video_is_opened_in_the_systems_player() {
     let mut app = TestApp::viewing(SMALL, 2);
     fail(&mut app, "no picture");
-    assert!(shows(&app, "Opens in your video player"));
+    assert!(shows(&app, "Play video (Space)"));
     assert!(!shows(&app, "This photo cannot be opened"));
-    let hint = ui(&app)
-        .find("Opens in your video player")
-        .unwrap()
-        .bounds();
+    let hint = ui(&app).find("Play video (Space)").unwrap().bounds();
     assert_eq!(
         clicked_at(&app, hint.center_x(), hint.y - 50.0),
+        ["VideoToggle"]
+    );
+    assert_eq!(
+        clicked_at(&app, SMALL.width - 27.0 - 38.0 * 3.0, 28.0),
         ["OpenWithSystem"]
     );
     let zoom = SMALL.width - 27.0 - 38.0 * 4.0;

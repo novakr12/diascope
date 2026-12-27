@@ -119,6 +119,7 @@ mod tests {
         let cache_dir = std::env::temp_dir().join(name);
         let root_dir = cache_dir.join("photos");
         let thumb = cache_dir.join("thumbs/0123456789abcdef_1_sm.jpg");
+        let _ = std::fs::remove_dir_all(&cache_dir);
         std::fs::create_dir_all(&root_dir).expect("create folders");
         std::fs::write(root_dir.join("a.jpg"), "photo").expect("write photo");
         let library = ActiveLibrary::open(root_dir.clone(), &cache_dir).expect("open library");
@@ -144,6 +145,7 @@ mod tests {
         assert_eq!(library.db.stats().expect("stats").total_photos, 1);
         prune_thumbs(&library.db, &library.thumbs);
         let kept = thumb.exists();
+        drop(library);
         let _ = std::fs::remove_dir_all(&cache_dir);
         assert!(kept, "the thumbnail is deleted");
     }

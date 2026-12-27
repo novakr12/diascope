@@ -13,6 +13,7 @@ mod tests;
 mod theme;
 mod thumbnails;
 mod timeline;
+mod video;
 mod view;
 mod viewer;
 
@@ -25,7 +26,7 @@ use diascope::config::{Config, ThemeChoice, load_settings, update_settings};
 use diascope::db::{FolderEntry, LibraryStats, MediaItem, MediaKind, MediaQuery, TimelineItem};
 use diascope::scanner::{ScanEvent, Scanner};
 use diascope::server::{ActiveLibrary, AppState};
-use diascope::share::detect_share_urls;
+use diascope::share::{ShareSession, detect_share_urls};
 use diascope::thumbs::{ThumbSize, safe_resolve_original};
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::key::Named;
@@ -43,6 +44,7 @@ use folders::FolderTree;
 use theme::Palette;
 use thumbnails::{Request, Thumbnails};
 use timeline::Timeline;
+use video::{VideoEvent, VideoPlayer};
 use viewer::{Picture, Viewer, ZOOM_STEP};
 
 #[cfg(target_os = "linux")]
@@ -85,10 +87,11 @@ pub enum Message {
     PickFolder,
     FolderPicked(Option<PathBuf>),
     LibrarySwitched(Result<(), String>),
+    KeyForgotten(bool),
 
     ToggleSharePanel,
     SetSharing(bool),
-    Shared(Result<Option<u16>, String>),
+    Shared(Result<Option<ShareSession>, String>),
     Copy(String, &'static str),
 
     Open(usize),
@@ -104,6 +107,12 @@ pub enum Message {
     ToggleDetails,
     Described(u64, Option<Box<MediaItem>>),
     PictureLoaded(TimelineItem, ThumbSize, Result<Picture, String>),
+    VideoToggle,
+    VideoLength((u64, u64)),
+    VideoScrub(u64),
+    VideoSeek,
+    VideoMute,
+    VideoEvent(VideoEvent),
     OpenWithSystem,
     ShowInFolder,
     Opened(Result<(), String>),
@@ -126,13 +135,17 @@ pub enum Load {
 pub struct Share {
     pub is_open: bool,
     pub is_busy: bool,
-    pub port: Option<u16>,
+    /// The running listener's port and session key, when Share is on.
+    pub session: Option<ShareSession>,
     pub links: Vec<ShareLink>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ShareLink {
     pub label: &'static str,
+    /// Clean address shown to the user: `http://192.168.1.20:8420`.
+    pub display_url: String,
+    /// Session link with the key, used for the QR code and the Copy button.
     pub url: String,
     pub qr: Option<Handle>,
 }
@@ -172,6 +185,7 @@ pub struct App {
     thumbnails: Thumbnails,
     selected: Option<usize>,
     viewer: Option<Viewer>,
+    video: Option<VideoPlayer>,
     flight: Option<Flight>,
 
     sidebar: Option<bool>,
@@ -226,6 +240,7 @@ impl App {
             thumbnails: Thumbnails::default(),
             selected: None,
             viewer: None,
+            video: None,
             flight: None,
             sidebar: None,
             is_picking_folder: false,
@@ -420,11 +435,16 @@ impl App {
             }
             Message::LibrarySwitched(Ok(())) => self.library_switched(),
             Message::LibrarySwitched(Err(err)) => self.notify(err),
+            Message::KeyForgotten(true) => Task::none(),
+            Message::KeyForgotten(false) => self.notify(
+                "Sharing is off, but this could not be saved. Old links may work again after a restart",
+            ),
 
             Message::ToggleSharePanel => {
                 self.share.is_open = !self.share.is_open;
-                if let Some(port) = self.share.port.filter(|_| self.share.is_open) {
-                    self.share.links = share_links(port);
+                if self.share.is_open {
+                    let session = self.share.session.as_ref();
+                    self.share.links = session.map(share_links).unwrap_or_default();
                 }
                 Task::none()
             }
@@ -450,6 +470,7 @@ impl App {
                         if let Some(viewer) = &mut self.viewer {
                             viewer.slide_to(index, item);
                         }
+                        self.reset_video(Some(item));
                         Task::batch([self.describe(item), self.load_pictures()])
                     }
                     None => Task::none(),
@@ -500,6 +521,22 @@ impl App {
                 if let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.item.id == id) {
                     viewer.media = media.map(|media| *media);
                 }
+                let media = self
+                    .viewer
+                    .as_ref()
+                    .and_then(|viewer| viewer.media.as_ref())
+                    .filter(|media| media.kind == MediaKind::Video);
+                if let Some(media) = media
+                    && let Some(video) = self.video.as_mut().filter(|video| video.media_id == id)
+                {
+                    match safe_resolve_original(&self.library.root_dir, &media.rel_path) {
+                        Ok(path) => {
+                            video.set_source(path);
+                            return video.find_length().map(Message::VideoLength);
+                        }
+                        Err(err) => video.error = Some(err),
+                    }
+                }
                 Task::none()
             }
             Message::PictureLoaded(item, size, picture) => {
@@ -508,7 +545,30 @@ impl App {
                 }
                 self.load_pictures()
             }
-            Message::OpenWithSystem => self.with_original(dialogs::open),
+            Message::VideoToggle => self.with_video(VideoPlayer::toggle_play),
+            Message::VideoLength((id, length)) => {
+                let video = self.video.as_mut();
+                if let Some(video) = video.filter(|video| video.media_id == id) {
+                    video.duration_ms = length;
+                }
+                Task::none()
+            }
+            Message::VideoScrub(position) => self.with_video(|video, _| {
+                video.scrub_to(position);
+                Task::none()
+            }),
+            Message::VideoSeek => self.with_video(VideoPlayer::end_scrub),
+            Message::VideoMute => self.with_video(VideoPlayer::toggle_mute),
+            Message::VideoEvent(event) => self.with_video(|video, size| {
+                video.handle_event(event);
+                video.fit_to(size)
+            }),
+            Message::OpenWithSystem => {
+                if let Some(video) = &mut self.video {
+                    video.stop();
+                }
+                self.with_original(dialogs::open)
+            }
             Message::ShowInFolder => self.with_original(dialogs::show_in_folder),
             Message::Opened(Ok(())) => Task::none(),
             Message::Opened(Err(err)) => self.notify(err),
@@ -699,6 +759,7 @@ impl App {
         self.is_refreshing = false;
         self.selected = None;
         self.viewer = None;
+        self.reset_video(None);
         self.flight = None;
         self.scroll = 0.0;
         let name = self.library_name();
@@ -726,13 +787,20 @@ impl App {
         Task::perform(work, Message::Shared)
     }
 
-    fn shared(&mut self, result: Result<Option<u16>, String>) -> Task<Message> {
+    fn shared(&mut self, result: Result<Option<ShareSession>, String>) -> Task<Message> {
         self.share.is_busy = false;
         match result {
-            Ok(port) => {
-                self.share.port = port;
-                self.share.links = port.map(share_links).unwrap_or_default();
-                Task::none()
+            Ok(session) => {
+                self.share.links = session.as_ref().map(share_links).unwrap_or_default();
+                self.share.session = session;
+                let key = self.served.share_key();
+                let is_off = key.is_none();
+                let save = update_settings(move |settings| settings.share_key = key);
+                if is_off {
+                    Task::perform(save, Message::KeyForgotten)
+                } else {
+                    Task::future(save).discard()
+                }
             }
             Err(err) => self.notify(format!("Cannot share: {err}")),
         }
@@ -756,7 +824,26 @@ impl App {
             .tile_place(item.id)
             .map(|_| Flight::opening(item.id, photo, thumbnail));
         self.viewer = Some(viewer);
+        self.reset_video(Some(item));
         Task::batch([self.describe(item), self.load_pictures()])
+    }
+
+    fn reset_video(&mut self, item: Option<TimelineItem>) {
+        self.video = item
+            .filter(|item| item.is_video)
+            .map(|item| VideoPlayer::new(item.id, item.duration_ms.map(u64::from)));
+    }
+
+    fn with_video(
+        &mut self,
+        change: impl FnOnce(&mut VideoPlayer, (u32, u32)) -> Task<VideoEvent>,
+    ) -> Task<Message> {
+        match (&mut self.video, &self.viewer) {
+            (Some(video), Some(viewer)) => {
+                change(video, viewer.video_size()).map(Message::VideoEvent)
+            }
+            _ => Task::none(),
+        }
     }
 
     fn tile_place(&self, id: u64) -> Option<Rectangle> {
@@ -781,6 +868,7 @@ impl App {
         if let Some(viewer) = &mut self.viewer {
             viewer.show(index, item);
         }
+        self.reset_video(Some(item));
         Task::batch([self.describe(item), self.load_pictures()])
     }
 
@@ -796,6 +884,7 @@ impl App {
         let Some(viewer) = self.viewer.take() else {
             return Task::none();
         };
+        self.reset_video(None);
         let (photo, darkness) = match (&self.flight, self.flying_tile()) {
             (Some(flight), Some(tile)) => (flight.place(tile), flight.darkness()),
             _ => {
@@ -821,6 +910,7 @@ impl App {
         };
         let Some(index) = self.timeline.position(viewer.item.id) else {
             self.viewer = None;
+            self.reset_video(None);
             self.flight = None;
             return Task::none();
         };
@@ -910,14 +1000,9 @@ impl App {
             Key::Named(Named::Escape) => Message::CloseViewer,
             Key::Named(Named::ArrowLeft) => Message::Step(-1),
             Key::Named(Named::ArrowRight) => Message::Step(1),
-            Key::Named(Named::Enter | Named::Space)
-                if self
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.item.is_video) =>
-            {
-                Message::OpenWithSystem
-            }
+            Key::Named(Named::Enter) if self.video.is_some() => Message::OpenWithSystem,
+            Key::Named(Named::Space) if self.video.is_some() => Message::VideoToggle,
+            Key::Character("m" | "M") if self.video.is_some() => Message::VideoMute,
             Key::Character("i" | "I") => Message::ToggleDetails,
             Key::Character("z" | "Z") => Message::ToggleZoom(Vector::ZERO),
             Key::Character("+" | "=") => Message::StepZoom(ZOOM_STEP),
@@ -1006,11 +1091,12 @@ fn repeats(key: &Key) -> bool {
     }
 }
 
-fn share_links(port: u16) -> Vec<ShareLink> {
-    detect_share_urls(port)
+fn share_links(session: &ShareSession) -> Vec<ShareLink> {
+    detect_share_urls(session)
         .into_iter()
         .map(|share| ShareLink {
             label: share.label,
+            display_url: share.display_url,
             qr: view::qr_code(&share.url),
             url: share.url,
         })

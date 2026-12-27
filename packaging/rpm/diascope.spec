@@ -28,6 +28,8 @@ Requires:       libxkbcommon
 Requires:       libxkbcommon-x11
 Requires:       libwayland-client
 Recommends:     /usr/bin/ffmpeg
+Recommends:     /usr/bin/ffplay
+Recommends:     /usr/bin/heif-dec
 Recommends:     xdg-utils
 Recommends:     (xdg-desktop-portal or kdialog or zenity)
 
@@ -37,7 +39,7 @@ with a full-screen viewer. The library is only read, never changed. The
 gallery can also be shared as a read-only web page on the local network, or
 run without a window on a server.
 
-Video thumbnails need ffmpeg.
+Video thumbnails and playback need ffmpeg, HEIC and AVIF photos need libheif.
 
 %prep
 %autosetup -n %{name}-%{version}

@@ -158,7 +158,7 @@ test.describe('while a library is being indexed', () => {
     });
     library.fill(1500, { folder: 'Backup', spacing: 60 });
     await expect(page.locator('#library-stats')).toContainText('1,520 photos');
-    await expect(page.locator('.day-count').first()).toHaveText('120');
+    await expect(page.locator('.day-count').first()).toHaveText('120+');
     expect(deeperPages).toEqual([]);
   });
 });

@@ -167,7 +167,7 @@ impl App {
 
     fn share_button(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        let is_shared = self.share.port.is_some();
+        let is_shared = self.share.session.is_some();
         let dot = container(Space::new().width(6).height(6)).style(theme::filled(palette.ok, 3.0));
         let icon = stack![
             container(symbol(Icon::Share, 16.0, self.scale)).padding([0, 2]),

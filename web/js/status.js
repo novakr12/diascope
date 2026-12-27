@@ -24,7 +24,15 @@ export async function loadStatus() {
   }
   state.version = data.version;
   state.root = data.root;
+  if (!data.shared) offerPhoneApp();
   applyScan(data);
+}
+
+function offerPhoneApp() {
+  if (!/Android/i.test(navigator.userAgent)) return;
+  const link = $('app-link');
+  link.href = `diascope://open?${new URLSearchParams({ address: window.location.origin })}`;
+  link.hidden = false;
 }
 
 export function applyScan(data) {
@@ -59,6 +67,13 @@ function describeEmptyGrid() {
   if (state.error) {
     return { title: 'Could not load the library', text: state.error, action: 'Try again' };
   }
+  if (isFiltered()) {
+    return {
+      title: 'No matches',
+      text: 'Nothing in this view matches the current search or filter.',
+      action: 'Clear filters'
+    };
+  }
   if (state.scanning) {
     const indexed = state.totalPhotos + state.totalVideos;
     return {
@@ -66,13 +81,6 @@ function describeEmptyGrid() {
       text: indexed > 0
         ? `${formatCount(indexed)} items found so far. New photos appear here as they are indexed.`
         : 'Reading metadata and building thumbnails.'
-    };
-  }
-  if (isFiltered()) {
-    return {
-      title: 'No matches',
-      text: 'Nothing in this view matches the current search or filter.',
-      action: 'Clear filters'
     };
   }
   return {

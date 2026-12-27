@@ -17,7 +17,7 @@
     <ul>
       <li>Browse by date or by folder, search by file name, folder or camera, and open photos full screen with zoom and camera details.</li>
       <li>New files in the folder show up on their own.</li>
-      <li>Videos open in your video player. Their thumbnails need ffmpeg.</li>
+      <li>Videos play in the window or open in your video player. Playback and thumbnails need ffmpeg.</li>
       <li>Share the gallery with a phone as a read-only web page on your local network or Tailscale. There is no password, so anyone who can reach the address can look at it while sharing is on.</li>
     </ul>
   </description>

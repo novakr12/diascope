@@ -423,6 +423,36 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_the_same_in_every_app() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/same_everywhere.json")).unwrap();
+        let taken_at = 1_749_771_000;
+        for case in cases["rows"].as_array().unwrap() {
+            let photos = case["photos"].as_u64().unwrap();
+            let size = (
+                case["size"][0].as_u64().unwrap() as u32,
+                case["size"][1].as_u64().unwrap() as u32,
+            );
+            let width = case["width"].as_f64().unwrap() as f32;
+            let mut items = Vec::new();
+            for id in 0..photos {
+                items.push(item(id, taken_at, size));
+            }
+            let timeline = Timeline::new(items, width, None);
+            let expected = case["rows"].as_array().unwrap();
+            assert_eq!(timeline.rows.len(), expected.len());
+            for (row, wanted) in timeline.rows.iter().zip(expected) {
+                let height = wanted[1].as_f64().unwrap();
+                assert_eq!(row.items.len(), wanted[0].as_u64().unwrap() as usize);
+                assert!(
+                    (f64::from(row.height) - height).abs() < 0.02,
+                    "{row:?} {height}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn arrow_keys_move_between_rows() {
         let timeline = Timeline::new(library(300), 1266.0, None);
         for row in timeline.rows.windows(2) {

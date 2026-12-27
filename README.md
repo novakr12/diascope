@@ -48,7 +48,8 @@ Download from [Releases](https://github.com/novakr12/diascope/releases):
   `diascope-<version>-x86_64-portable.zip`
 - **From source**: see [Build from source](#build-from-source)
 
-Install `ffmpeg` too for video thumbnails. The Linux packages suggest or install it for you.
+Install `ffmpeg` (with `ffplay` for the sound) too to see and play videos, and `heif-dec` from libheif
+for HEIC and AVIF photos. The Linux packages suggest or install them for you.
 
 ## Desktop app
 
@@ -65,7 +66,12 @@ Close an open Diascope window before you start it with another folder.
   folder keeps its own index and thumbnails.
 - **Share** starts a read-only web page on your LAN or Tailscale address and shows a QR code to
   scan with a phone. The page has no controls for the window, the folder or the share switch.
-- **Videos** open in the video player of your system. The web page plays them itself.
+  The link opens the library in the Android app or in a browser, both encrypted. It carries a
+  random key, the address alone does not open the library.
+  The key stays the same after a restart. Turning Share off revokes it.
+- **Videos** play inline inside the viewer when `ffmpeg` is on `PATH` — `Space` plays or pauses,
+  `m` mutes and a scrub bar seeks. `Enter` or the button in the top bar still opens the video in
+  the video player of your system. The web page plays them itself.
 - To use your browser instead of the window, run `diascope --serve --open`.
 
 | Keys | Action |
@@ -76,7 +82,9 @@ Close an open Diascope window before you start it with another folder.
 | `←` / `→` | Previous / next photo in the viewer |
 | `i` | Details |
 | `z`, `+` / `-`, `0` | Zoom in or fit, zoom in steps, fit to the window |
-| `Enter` | Play the open video in your video player |
+| `Space` | Play or pause the open video inline |
+| `m` | Mute or unmute the open video |
+| `Enter` | Open the video in your video player |
 | `Esc` | Close the viewer or the share panel |
 | `F11` | Full screen |
 
@@ -102,7 +110,7 @@ page:
 diascope --serve ~/Pictures
 
 # Be explicit, and make it reachable over your LAN / Tailscale
-diascope --serve --dir /srv/photos --host 0.0.0.0 --port 8090
+diascope --serve --dir /srv/photos --host 0.0.0.0 --port 8420
 ```
 
 On Windows the terminal does not wait for the desktop build: the prompt returns while the server
@@ -136,11 +144,25 @@ change it.
 - The **desktop window** reads the library directly and opens no port.
 - The **share switch** opens a read-only web page to your network. It answers to IP
   addresses, plain computer names, Tailscale names (`*.ts.net`) and home network names such as
-  `*.local` and `*.lan`. Switching it off also disconnects every device that is still connected.
+  `*.local` and `*.lan`. Turning it on protects the listener with a random key that is embedded in the
+  QR code and the copied link, so only a device given that link can get in. Switching it off also
+  disconnects every device that is still connected and revokes the old links. The key is not
+  sent when the link is opened, only with the button you press there:
+  - The **Android app** connects encrypted and accepts only the certificate named in the link, so
+    nobody in the network can read along or pretend to be your computer.
+  - **Open in this browser** is encrypted too. The browser warns, because Diascope made the
+    certificate itself, and cannot tell whether it is the right one.
+  - **Open without encryption** gives no warning, but others in the network could read along, get
+    the key and open the library until you turn Share off. Use it only in a network you trust.
+
+  The page with these buttons is itself not encrypted, so somebody who can change the traffic in
+  the network could change it. In a network you do not trust, copy the link from the computer into
+  the app instead of scanning it, or use the Tailscale address.
 - A **headless server** answers to any host name, so that it works behind a reverse proxy. Put
   the access control there when others can reach it. Without one, web sites you visit in a browser
   that can reach the server may read the library too. It only opens the extra share listener when
-  you pass `--share`.
+  you pass `--share`. Its key stays the same after a restart: to end old links, remove `share_key`
+  from `~/.config/diascope/config.json` and start it again.
 
 ## Docker
 
@@ -148,7 +170,7 @@ change it.
 docker build -t diascope .
 
 docker run --rm \
-  -p 8090:8090 \
+  -p 8420:8420 \
   -v ~/Pictures:/photos:ro \
   -v diascope-cache:/cache \
   diascope
@@ -192,7 +214,8 @@ Measured on Linux with a library of 20,000 photos:
 
 ## Supported formats
 
-- Photos: JPEG, PNG, WebP, GIF, BMP, TIFF
+- Photos: JPEG, PNG, WebP, GIF, BMP, TIFF, and with `heif-dec` (libheif) or ffmpeg 8.1 or newer also
+  AVIF, HEIC and HEIF
 - Video: MP4, M4V, MOV, WebM, MKV
 
 ## How it works
@@ -201,18 +224,22 @@ Measured on Linux with a library of 20,000 photos:
 - `src/db` — SQLite metadata index.
 - `src/scanner` — read-only library scan plus the filesystem watcher.
 - `src/thumbs` — JPEG thumbnail cache with bounded concurrency.
-- `src/share.rs` — LAN / Tailscale address detection, QR codes and the share listener.
+- `src/share.rs` — LAN / Tailscale address detection, QR codes, the share key and certificate.
 - `src/server/` — the HTTP server, one file per concern:
   - `mod.rs` builds the two routers: headless and shared. `guard.rs` keeps foreign host names and
     web sites away from the shared one.
   - `media.rs`, `thumbnails.rs`, `originals.rs` (byte ranges, downloads) and `static_files.rs`
     (the files of `web/` listed in `assets.rs`) answer the requests.
   - `events.rs` tells every open page about scans, `library.rs` and `state.rs` hold the folder
-    being served, `listener.rs` and `run.rs` open the ports.
+    being served, `listener.rs` and `run.rs` open the ports. `listener.rs`
+    takes encrypted and plain connections on the same port.
 - `src/app/` — the desktop window. It uses the modules above directly, without HTTP.
 - `vendor/iced_tiny_skia` — the renderer of the window with the changes in its `PATCH.md`.
 - `src/main.rs` — picks the mode: desktop window or headless server.
-- `web/` — the web page, plain HTML, CSS and JavaScript without a build step.
+- `web/` — the web page, plain HTML, CSS and JavaScript without a build step. It is deliberately
+  kept small and feature-frozen: a lightweight, read-only browser fallback for QR sharing and the
+  headless Docker image (`--serve`). New UI features go to the native desktop window and the
+  Android app instead.
 - `packaging/` — the packages, `install-local.sh` and the checks CI runs on the window, the packages
   and the Docker image. See [`packaging/README.md`](packaging/README.md).
 

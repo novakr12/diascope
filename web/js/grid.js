@@ -98,7 +98,8 @@ function updateSection(section, day, item) {
     section.title.remove();
     section.title = null;
   }
-  section.count.textContent = formatCount(day.end - day.start);
+  const hasMore = state.hasMore && day.end === timeline.items.length;
+  section.count.textContent = `${formatCount(day.end - day.start)}${hasMore ? '+' : ''}`;
   section.node.style.top = `${day.top}px`;
   section.node.style.height = `${day.height}px`;
 }

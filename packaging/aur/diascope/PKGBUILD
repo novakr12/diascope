@@ -17,7 +17,8 @@ depends=(
   'hicolor-icon-theme'
 )
 optdepends=(
-  'ffmpeg: video thumbnails'
+  'ffmpeg: video thumbnails and playback'
+  'libheif: HEIC and AVIF photos'
   'xdg-utils: open videos in your video player'
   'xdg-desktop-portal: choose a folder with the dialog of your desktop'
   'kdialog: choose a folder without a desktop portal'

@@ -78,14 +78,15 @@ Maintainer: novakr12 <novakr12@users.noreply.github.com>
 Homepage: https://github.com/novakr12/diascope
 Installed-Size: ${installed_size}
 Depends: libc6 (>= ${glibc}), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, hicolor-icon-theme
-Recommends: ffmpeg, xdg-utils, xdg-desktop-portal | kdialog | zenity
+Recommends: ffmpeg, libheif-examples, libheif-plugin-libde265, xdg-utils, xdg-desktop-portal | kdialog | zenity
 Description: Private, folder-native photo and video gallery
  Shows a folder of photos and videos as a timeline and a folder tree, with a
  full-screen viewer. The library is only read, never changed. The gallery can
  also be shared as a read-only web page on the local network, or run without a
  window on a server.
  .
- Video thumbnails need ffmpeg.
+ Video thumbnails and playback need ffmpeg, HEIC and AVIF photos need
+ libheif-examples.
 EOF
 chmod 0644 "$stage_dir/DEBIAN/control"
 

@@ -147,6 +147,28 @@ pub fn duration(ms: u64) -> String {
     }
 }
 
+pub fn resolution(width: usize, height: usize) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let size = format!("{} × {}", count(width), count(height));
+    let megapixels = (width * height) as f64 / 1e6;
+    if megapixels < 0.1 {
+        return Some(size);
+    }
+    Some(format!("{size} · {} MP", rounded(megapixels)))
+}
+
+pub fn camera(make: &str, model: &str) -> Option<String> {
+    let (make, model) = (make.trim(), model.trim());
+    let name = if model.to_lowercase().starts_with(&make.to_lowercase()) {
+        model.to_owned()
+    } else {
+        format!("{make} {model}").trim().to_owned()
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 pub fn bytes(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -157,8 +179,15 @@ pub fn bytes(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    let decimals = usize::from(value < 10.0);
-    format!("{value:.decimals$} {}", UNITS[unit])
+    format!("{} {}", rounded(value), UNITS[unit])
+}
+
+fn rounded(value: f64) -> String {
+    if value < 10.0 {
+        format!("{:.1}", (value * 10.0).round() / 10.0)
+    } else {
+        format!("{:.0}", value.round())
+    }
 }
 
 pub fn one_line(name: &str) -> Cow<'_, str> {
@@ -264,5 +293,46 @@ mod tests {
     fn line_breaks_in_names_become_spaces() {
         assert_eq!(one_line("a\nb\tc.jpg"), "a b c.jpg");
         assert_eq!(one_line("plain name.jpg"), "plain name.jpg");
+    }
+
+    #[test]
+    fn labels_are_the_same_in_every_app() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/same_everywhere.json")).unwrap();
+        for case in cases["dates"].as_array().unwrap() {
+            let taken_at = case[0].as_i64().unwrap();
+            let month = case[1].as_str().unwrap();
+            let day = case[2].as_str().unwrap();
+            let date = case[3].as_str().unwrap();
+            let full = case[4].as_str().unwrap();
+            assert_eq!(month_label(taken_at), month);
+            assert_eq!(day_label(taken_at), day);
+            assert_eq!(date_label(taken_at), date);
+            assert_eq!(full_date(taken_at), full);
+        }
+        for case in cases["sizes"].as_array().unwrap() {
+            let size = case[0].as_u64().unwrap();
+            assert_eq!(bytes(size), case[1].as_str().unwrap());
+        }
+        for case in cases["durations"].as_array().unwrap() {
+            let ms = case[0].as_u64().unwrap();
+            assert_eq!(duration(ms), case[1].as_str().unwrap());
+        }
+        for case in cases["counts"].as_array().unwrap() {
+            let number = case[0].as_u64().unwrap() as usize;
+            assert_eq!(count(number), case[1].as_str().unwrap());
+        }
+        for case in cases["resolutions"].as_array().unwrap() {
+            let width = case[0].as_u64().unwrap() as usize;
+            let height = case[1].as_u64().unwrap() as usize;
+            let text = case[2].as_str().unwrap();
+            assert_eq!(resolution(width, height).unwrap_or_default(), text);
+        }
+        for case in cases["cameras"].as_array().unwrap() {
+            let make = case[0].as_str().unwrap();
+            let model = case[1].as_str().unwrap();
+            let text = case[2].as_str().unwrap();
+            assert_eq!(camera(make, model).unwrap_or_default(), text);
+        }
     }
 }

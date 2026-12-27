@@ -31,11 +31,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Install ffmpeg for the video tests
+      - name: Install ffmpeg and libheif for the video and photo tests
         run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg
+          sudo apt-get install --yes --no-install-recommends ffmpeg libheif-examples \
+            libheif-plugin-libde265
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -59,11 +60,12 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@v7
-      - name: Install ffmpeg for the video tests
+      - name: Install ffmpeg and libheif for the video and photo tests
         run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg
+          sudo apt-get install --yes --no-install-recommends ffmpeg libheif-examples \
+            libheif-plugin-libde265
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -136,6 +138,33 @@ jobs:
           name: linux-packages
           path: dist/linux/*
           if-no-files-found: error
+
+  phone:
+    name: Phone app and desktop program together
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --no-default-features
+      - uses: actions/checkout@v7
+        with:
+          repository: novakr12/diascope-android
+          path: phone
+      - name: Check that both apps test the same labels, folders and rows
+        run: cmp tests/same_everywhere.json phone/app/src/test/resources/same_everywhere.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew --no-daemon testDebugUnitTest --tests '*InteropTest*'
+        working-directory: phone
+        env:
+          DIASCOPE_BIN: ${{ github.workspace }}/target/debug/diascope
 
   docker:
     name: Docker image

@@ -3,7 +3,8 @@ import { clearStageAnimation, prefersReducedMotion } from './flip.js';
 import { clamp } from './format.js';
 
 const MIN_ZOOM = 1;
-const MAX_ZOOM = 6;
+const LEAST_LARGEST_ZOOM = 6;
+const LARGEST_PIXEL = 2;
 const TOGGLE_ZOOM = 2.5;
 const KEY_STEP = 1.35;
 const SMOOTH_MS = 220;
@@ -22,6 +23,7 @@ let drag = null;
 let smoothTimer = 0;
 let hasJustPanned = false;
 let zoomChanged = () => {};
+let photoWidth = () => 0;
 
 function activeMedia() {
   return video.hidden ? image : video;
@@ -71,9 +73,13 @@ function applyZoom(isSmooth) {
   zoomChanged();
 }
 
+function largestZoom() {
+  return Math.max(LEAST_LARGEST_ZOOM, LARGEST_PIXEL * photoWidth() / Math.max(1, activeMedia().offsetWidth));
+}
+
 function setZoom(nextScale, { at = null, smooth = true } = {}) {
   clearStageAnimation();
-  let target = clamp(nextScale, MIN_ZOOM, MAX_ZOOM);
+  let target = clamp(nextScale, MIN_ZOOM, largestZoom());
   if (target < 1.03) target = 1;
   const ratio = target / scale;
   /* Keep the point under the cursor pinned while the scale changes. */
@@ -168,8 +174,9 @@ function endDrag(event) {
   drag = null;
 }
 
-export function initZoom({ onChange }) {
+export function initZoom({ onChange, widthOfPhoto }) {
   zoomChanged = onChange;
+  photoWidth = widthOfPhoto;
   zoomButton.addEventListener('click', () => toggleZoom());
   image.addEventListener('dblclick', (event) => {
     event.preventDefault();

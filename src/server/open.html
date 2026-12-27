@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>Diascope</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 14vh auto; padding: 0 1.5rem }
+    h1 { font-size: 1.25rem }
+    a { display: block; margin-top: 1.5rem; padding: .75rem 1rem; border: 1px solid; border-radius: .75rem; color: inherit; font-weight: 600; text-align: center; text-decoration: none }
+    p { margin: .5rem 0 0 }
+    [hidden] { display: none }
+  </style>
+</head>
+<body>
+  <main id="missing">
+    <h1>This link has no valid key</h1>
+    <p>Open Share in Diascope on the computer, then scan the code or copy the link again. The address alone does not open the library, and turning Share off ends old links.</p>
+  </main>
+  <main id="ways" hidden>
+    <h1>Open the photo library</h1>
+    <div id="app" hidden>
+      <a id="app-link">Open in the Diascope app</a>
+      <p>Encrypted. The app checks that it talks to this computer.</p>
+    </div>
+    <a id="encrypted">Open in this browser</a>
+    <p>The browser will warn you, because Diascope made the certificate itself. Continue anyway to get in.</p>
+    <a id="plain">Open without encryption</a>
+    <p>No warning, but only for a network you trust. Others in it could read along and open the library until Share is turned off.</p>
+  </main>
+  <script>
+    const find = (id) => document.getElementById(id);
+    const key = new URLSearchParams(location.hash.slice(1));
+    const [token, cert] = [key.get('token') ?? '', key.get('cert') ?? ''];
+    if (/^[0-9a-f]{32}$/.test(token) && /^[0-9a-f]{32}$/.test(cert)) {
+      const address = `http://${location.host}`;
+      find('app-link').href = `diascope://open?${new URLSearchParams({ address, token, cert })}`;
+      find('app').hidden = !/Android/i.test(navigator.userAgent);
+      find('plain').href = `${address}/?token=${token}`;
+      find('encrypted').href = `https://${location.host}/?token=${token}`;
+      for (const id of ['plain', 'encrypted']) {
+        find(id).addEventListener('click', (event) => {
+          event.preventDefault();
+          location.replace(event.currentTarget.href);
+        });
+      }
+      find('missing').hidden = true;
+      find('ways').hidden = false;
+    }
+  </script>
+</body>
+</html>

@@ -3,8 +3,12 @@ use std::time::Duration;
 use diascope::db::media_id;
 use diascope::scanner::ScanEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::version::{TLS12, TLS13};
 
-use crate::support::{EventReader, Fixture, PHOTO_REL, wait_until, write_png};
+use crate::support::{
+    EventReader, Fixture, PHOTO_REL, encrypt, read_response, wait_until, write_png,
+};
 
 #[tokio::test]
 async fn a_new_page_learns_the_current_state_at_once() {
@@ -136,20 +140,25 @@ async fn stopping_the_share_ends_open_pages_and_downloads() {
 
     let state = &fixture.state;
     assert_eq!(state.share_port().await, None);
-    let port = state.enable_share().await.expect("share");
-    assert_eq!(state.enable_share().await, Ok(port), "restarted");
-    assert_eq!(state.share_port().await, Some(port));
+    let session = state.enable_share().await.expect("share");
+    assert_eq!(state.enable_share().await, Ok(session.clone()), "restarted");
+    assert_eq!(state.share_port().await, Some(session.port));
 
-    let addr = ([127, 0, 0, 1], port).into();
-    let mut page = EventReader::open(addr).await;
+    let addr = ([127, 0, 0, 1], session.port).into();
+    let auth = [("X-Diascope-Token", session.token.as_str())];
+    let mut page = EventReader::open_with(addr, &auth).await;
     page.next().await.expect("current state");
     let url = format!("/api/original/{}", media_id("film.mp4"));
-    let mut download = crate::support::open_request(addr, "GET", &url, &[]).await;
+    let mut download = crate::support::open_request(addr, "GET", &url, &auth).await;
     download.read_u8().await.expect("first byte");
 
-    let mut impatient = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    let two =
-        ["/api/events", "/"].map(|path| format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+    let mut impatient = TcpStream::connect(addr).await.expect("connect");
+    let two = ["/api/events", "/"].map(|path| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Diascope-Token: {}\r\n\r\n",
+            session.token
+        )
+    });
     let sent = impatient.write_all(two.concat().as_bytes()).await;
     sent.expect("send two requests");
     impatient.read_u8().await.expect("first byte");
@@ -162,5 +171,62 @@ async fn stopping_the_share_ends_open_pages_and_downloads() {
     let mut rest = Vec::new();
     let _ = download.read_to_end(&mut rest).await;
     assert!(rest.len() < 256 * 1024 * 1024, "the download went on");
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(TcpStream::connect(addr).await.is_err());
+
+    let next = state.enable_share().await.expect("share again");
+    assert_ne!(next.token, session.token, "old links still work");
+    state.disable_share().await;
+}
+
+#[tokio::test]
+async fn one_port_takes_encrypted_and_plain_connections() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.enable_share().await.expect("share");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], session.port));
+    let connect = || async { TcpStream::connect(addr).await.expect("connect") };
+
+    let mut stalled = Vec::new();
+    for _ in 0..40 {
+        stalled.push(connect().await);
+    }
+    let token = &session.token;
+    let home = format!("GET /?token={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    for version in [&TLS12, &TLS13] {
+        let encrypted = encrypt(connect().await, &session.cert, version).await;
+        let mut encrypted = encrypted.expect("handshake");
+        encrypted.write_all(home.as_bytes()).await.expect("send");
+        let answer = read_response(&mut encrypted).await;
+        let cookie = answer.header("set-cookie").expect("cookie");
+        assert!(cookie.starts_with("__Host-diascope_share="), "{cookie}");
+        assert!(cookie.ends_with("; Secure"), "{cookie}");
+    }
+    let mut plain = connect().await;
+    plain.write_all(home.as_bytes()).await.expect("send");
+    let answer = read_response(&mut plain).await;
+    let cookie = answer.header("set-cookie").expect("cookie");
+    assert!(cookie.starts_with("diascope_share="), "{cookie}");
+
+    let other = "0".repeat(32);
+    assert!(encrypt(connect().await, &other, &TLS13).await.is_err());
+
+    let path = format!("/api/original/{}", media_id("film.mp4"));
+    let film = std::fs::File::create(fixture.root.join("film.mp4")).expect("create film");
+    film.set_len(256 * 1024 * 1024).expect("grow film");
+    fixture.scanner.scan_once().await.expect("scan");
+    let encrypted = encrypt(connect().await, &session.cert, &TLS13).await;
+    let mut download = encrypted.expect("handshake");
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nX-Diascope-Token: {token}\r\n\r\n");
+    download.write_all(request.as_bytes()).await.expect("send");
+    download.read_u8().await.expect("first byte");
+    tokio::time::timeout(Duration::from_secs(8), fixture.state.disable_share())
+        .await
+        .expect("sharing did not stop");
+    let mut rest = Vec::new();
+    let _ = download.read_to_end(&mut rest).await;
+    assert!(rest.len() < 256 * 1024 * 1024, "the download went on");
+
+    let next = fixture.state.enable_share().await.expect("share again");
+    assert_ne!(next.cert, session.cert);
+    fixture.state.disable_share().await;
 }

@@ -22,7 +22,7 @@ test.describe('a photo taken shortly before midnight', () => {
   test('keeps its day and time in a browser of another time zone', async ({ gallery, page }) => {
     await expect(page.locator('.day-label')).toHaveText('Thu, Mar 19');
     await gallery.open('evening.bmp');
-    await expect(page.locator('#lb-date')).toHaveText('Thu, Mar 19 · 11:30 PM');
+    await expect(page.locator('#lb-date')).toHaveText('Thu, Mar 19, 2026 · 23:30');
   });
 });
 

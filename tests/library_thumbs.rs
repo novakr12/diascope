@@ -1,7 +1,9 @@
 mod library_support;
 use library_support::*;
 
-use diascope::db::MediaItem;
+use std::process::Command;
+
+use diascope::db::{MediaItem, MediaQuery};
 use diascope::thumbs::{ThumbCache, ThumbSize};
 use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -446,4 +448,33 @@ async fn originals_are_upright_and_fit_the_limit() {
         assert!(original(&photo_item(name)).await.is_err(), "{name}");
     }
     assert!(cache_files(&sandbox).is_empty(), "nothing is saved");
+}
+
+#[tokio::test]
+async fn photos_of_an_iphone_are_whole_and_upright() {
+    let sandbox = Sandbox::new();
+    sandbox.write("tiled.heic", include_bytes!("photos/tiled.heic"));
+    sandbox.write("tiled.avif", include_bytes!("photos/tiled.avif"));
+    let scanner = sandbox.scanner();
+    scanner.scan_once().await.expect("scan");
+    let items = query_all(scanner.db(), &MediaQuery::default());
+    assert_eq!(items.len(), 2);
+    let has_libheif = ["heif-dec", "heif-convert"]
+        .iter()
+        .any(|program| Command::new(program).arg("--version").output().is_ok());
+    for item in &items {
+        assert_eq!((item.width, item.height), (192, 256), "{}", item.rel_path);
+        let jpeg = match thumb(&sandbox, item, ThumbSize::Lg).await {
+            Ok((jpeg, _)) => jpeg,
+            Err(err) if !has_libheif => {
+                eprintln!("skipped: {err}");
+                continue;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let picture = decode(&jpeg);
+        assert_eq!(picture.dimensions(), (192, 256), "{}", item.rel_path);
+        let expected = [[200, 30, 30], [30, 160, 30], [30, 30, 200], [220, 200, 30]];
+        assert_colors(corners(&picture), expected, 24, &item.rel_path);
+    }
 }

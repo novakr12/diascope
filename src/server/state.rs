@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use axum::response::sse::Event;
 use tokio::sync::broadcast;
@@ -10,7 +10,7 @@ use super::library::ActiveLibrary;
 use super::{build_shared_router, listener::SHARE_HOST};
 use crate::config::{Config, DEFAULT_SHARE_PORT, cache_dir_for_root, update_settings};
 use crate::scanner::Scanner;
-use crate::share::ShareHandle;
+use crate::share::{ShareHandle, ShareKey, ShareSession};
 use crate::thumbs::ThumbCache;
 
 /// Shared application state handed to every route.
@@ -27,6 +27,7 @@ pub struct AppState {
     share: ShareHandle,
     /// Preferred port for the LAN / Tailscale listener.
     share_port: u16,
+    share_key: Arc<Mutex<Option<ShareKey>>>,
 }
 
 struct Served {
@@ -61,6 +62,7 @@ impl AppState {
         let state = Self {
             watch: config.watch,
             share_port: config.share_port,
+            share_key: Arc::new(Mutex::new(config.share_key.clone())),
             ..Self::with_library(library)
         };
         state.library().start_indexing(state.watch);
@@ -76,6 +78,7 @@ impl AppState {
             watch: false,
             share: ShareHandle::default(),
             share_port: DEFAULT_SHARE_PORT,
+            share_key: Arc::default(),
         }
     }
 
@@ -121,18 +124,42 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn enable_share(&self) -> Result<u16, String> {
+    /// Start (or keep) the LAN / Tailscale listener behind its session key.
+    ///
+    /// The key stays the same until sharing is switched off, so phones that
+    /// scanned the code keep working after a restart.
+    pub async fn enable_share(&self) -> Result<ShareSession, String> {
+        let identity = {
+            let mut saved = self.saved_key();
+            match saved.as_ref().and_then(|key| key.open().ok()) {
+                Some(identity) => identity,
+                None => saved.insert(ShareKey::new()?).open()?,
+            }
+        };
         self.share
             .start(
                 SHARE_HOST,
-                build_shared_router(self.clone()),
+                build_shared_router(self.clone(), identity.token.clone()),
                 self.share_port,
+                identity,
             )
             .await
     }
 
     pub async fn disable_share(&self) {
         self.share.stop().await;
+        *self.saved_key() = None;
+    }
+
+    /// The secrets to remember for the next start.
+    pub fn share_key(&self) -> Option<ShareKey> {
+        self.saved_key().clone()
+    }
+
+    fn saved_key(&self) -> MutexGuard<'_, Option<ShareKey>> {
+        self.share_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The port the library is shared on, if it is.

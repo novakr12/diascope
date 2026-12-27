@@ -8,8 +8,9 @@
 | Arch AUR | [`aur/`](aur/) |
 | Windows installer (Inno Setup) | [`windows/diascope.iss`](windows/diascope.iss) |
 
-`ffmpeg` is optional everywhere: without it videos have no thumbnails. The folder dialog uses the
-desktop portal, `kdialog` or `zenity`, whichever is there.
+`ffmpeg` (with `ffplay`) and `heif-dec` from libheif are optional everywhere. Without ffmpeg videos
+have no thumbnails and do not play in the window, without libheif HEIC and AVIF photos need ffmpeg 8.1
+or newer. The folder dialog uses the desktop portal, `kdialog` or `zenity`, whichever is there.
 
 ## Release
 

@@ -14,7 +14,7 @@ mod thumbnails;
 mod timeline;
 
 use axum::Router;
-use axum::middleware::from_fn;
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 
 pub use library::ActiveLibrary;
@@ -38,6 +38,13 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub fn build_shared_router(state: AppState) -> Router {
-    build_router(state).layer(from_fn(guard::shared_requests))
+/// The read-only gallery served to other devices, gated by the Share session
+/// key so only someone who scanned the QR code gets in.
+pub fn build_shared_router(state: AppState, token: String) -> Router {
+    build_router(state)
+        .layer(axum::Extension(guard::Shared))
+        .layer(from_fn_with_state(
+            std::sync::Arc::new(token),
+            guard::shared_requests,
+        ))
 }

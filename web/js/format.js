@@ -1,11 +1,7 @@
-const dateFormat = (options) => new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+const dateFormat = (options) => new Intl.DateTimeFormat('en-US', { ...options, timeZone: 'UTC' });
 const MONTH_FMT = dateFormat({ month: 'long', year: 'numeric' });
 const DAY_FMT = dateFormat({ weekday: 'short', month: 'short', day: 'numeric' });
-const TIME_FMT = dateFormat({ hour: 'numeric', minute: '2-digit' });
-const FULL_FMT = dateFormat({
-  weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
-  hour: 'numeric', minute: '2-digit', second: '2-digit'
-});
+const FULL_FMT = dateFormat({ weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 
 export function clamp(value, min, max) {
   return value < min ? min : value > max ? max : value;
@@ -18,7 +14,11 @@ function pad2(value) {
 export function formatCount(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '0';
-  return n.toLocaleString();
+  return n.toLocaleString('en-US');
+}
+
+function rounded(value) {
+  return value < 10 ? (Math.round(value * 10) / 10).toFixed(1) : String(Math.round(value));
 }
 
 export function formatBytes(bytes) {
@@ -31,8 +31,7 @@ export function formatBytes(bytes) {
     value /= 1024;
     index += 1;
   }
-  const rounded = value < 10 ? value.toFixed(1) : String(Math.round(value));
-  return `${rounded} ${units[index]}`;
+  return `${rounded(value)} ${units[index]}`;
 }
 
 export function formatDuration(ms) {
@@ -42,6 +41,23 @@ export function formatDuration(ms) {
   const seconds = total % 60;
   if (hours > 0) return `${hours}:${pad2(minutes)}:${pad2(seconds)}`;
   return `${minutes}:${pad2(seconds)}`;
+}
+
+export function formatResolution(width, height) {
+  if (!(width > 0 && height > 0)) return '';
+  const megapixels = (width * height) / 1000000;
+  const size = `${formatCount(width)} × ${formatCount(height)}`;
+  if (megapixels < 0.1) return size;
+  return `${size} · ${rounded(megapixels)} MP`;
+}
+
+export function cameraName({ camera_make: maker, camera_model: name }) {
+  const make = typeof maker === 'string' ? maker.trim() : '';
+  const model = typeof name === 'string' ? name.trim() : '';
+  if (make && model) {
+    return model.toLowerCase().startsWith(make.toLowerCase()) ? model : `${make} ${model}`;
+  }
+  return model || make;
 }
 
 export function hexToRgba(hex, alpha) {
@@ -66,6 +82,10 @@ export function dateOf(item) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function timeOf(date) {
+  return `${date.getUTCHours()}:${pad2(date.getUTCMinutes())}`;
+}
+
 export function monthLabelOf(item) {
   const date = dateOf(item);
   return date ? MONTH_FMT.format(date) : 'Undated';
@@ -79,10 +99,10 @@ export function dayLabelOf(item) {
 export function describeItemDate(item) {
   const date = dateOf(item);
   if (!date) return 'Unknown date';
-  return `${DAY_FMT.format(date)} · ${TIME_FMT.format(date)}`;
+  return `${DAY_FMT.format(date)}, ${date.getUTCFullYear()} · ${timeOf(date)}`;
 }
 
 export function describeFullDate(item) {
   const date = dateOf(item);
-  return date ? FULL_FMT.format(date) : 'Unknown';
+  return date ? `${FULL_FMT.format(date)} at ${timeOf(date)}:${pad2(date.getUTCSeconds())}` : 'Unknown';
 }

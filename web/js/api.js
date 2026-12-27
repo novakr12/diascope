@@ -9,6 +9,7 @@ export async function fetchJSON(path, { params = {}, method, signal } = {}) {
     signal,
     cache: 'no-store'
   });
+  if (response.status === 401) window.location.reload();
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const data = await response.json();
   signal?.throwIfAborted();

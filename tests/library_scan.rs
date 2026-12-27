@@ -154,7 +154,7 @@ async fn rescans_follow_every_kind_of_change() {
     rescan("deleted", 0, 4, names([])).await;
 }
 
-type Snapshot = Vec<(PathBuf, SystemTime, Option<Vec<u8>>)>;
+type Snapshot = Vec<(PathBuf, Option<SystemTime>, Option<Vec<u8>>)>;
 
 fn snapshot(root: &Path) -> Snapshot {
     let mut entries: Snapshot = walkdir::WalkDir::new(root)
@@ -166,11 +166,9 @@ fn snapshot(root: &Path) -> Snapshot {
                 .file_type()
                 .is_file()
                 .then(|| std::fs::read(entry.path()).expect("read file"));
-            (
-                entry.into_path(),
-                metadata.modified().expect("modified"),
-                content,
-            )
+            let is_late = cfg!(windows) && metadata.is_dir();
+            let modified = metadata.modified().expect("modified");
+            (entry.into_path(), (!is_late).then_some(modified), content)
         })
         .collect();
     entries.sort();

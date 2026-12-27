@@ -32,7 +32,7 @@ impl App {
 
     fn share_content(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        let is_on = self.share.port.is_some();
+        let is_on = self.share.session.is_some();
         let switch = toggler(is_on)
             .size(22)
             .style(theme::switch(palette))
@@ -54,18 +54,22 @@ impl App {
         ]
         .align_y(Alignment::Center);
         let hint = if is_on {
-            "Read-only access on your local Wi-Fi or Tailscale network."
+            "Scan the code or copy the link, the address alone does not open it. Turning Share off ends old links."
         } else {
             "Turn this on to let other devices on your network browse the library read-only."
         };
         let hint = text(hint).size(12).color(palette.muted);
         let mut content = column![column![head, hint].spacing(8)].spacing(14);
-        if let Some(port) = self.share.port
+        if let Some(session) = &self.share.session
             && self.share.links.is_empty()
         {
-            let nothing = text!("Listening on port {port}, no LAN or Tailscale address found.")
-                .size(12)
-                .color(palette.muted);
+            let nothing = text!(
+                "No LAN or Tailscale address was found. Put this computer's address in {}",
+                session.link("ADDRESS")
+            )
+            .size(12)
+            .wrapping(Wrapping::WordOrGlyph)
+            .color(palette.muted);
             let nothing = container(nothing)
                 .width(Length::Fill)
                 .padding([10, 12])
@@ -96,7 +100,7 @@ impl App {
                 container(missing).padding(60)
             }
         };
-        let url = text(&link.url)
+        let url = text(&link.display_url)
             .size(12)
             .font(Font::MONOSPACE)
             .line_height(LineHeight::Absolute(16.into()))

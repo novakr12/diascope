@@ -6,7 +6,8 @@ import {
   appendToGrid, initGrid, isScrolling, lastItemInView, resetGrid, retryBrokenTiles, syncGrid
 } from './grid.js';
 import {
-  closeLightbox, initLightbox, isLightboxOpen, openItem, openLightbox, stepLightbox, syncLightbox
+  closeLightbox, initLightbox, isLightboxOpen, openItem, openLightbox, stepLightbox,
+  syncLightbox, toggleMute, toggleVideo
 } from './lightbox.js';
 import { createLiveUpdates } from './live.js';
 import { isLoading, loadMore, onMediaChange, refresh, reload } from './media.js';
@@ -30,7 +31,9 @@ const LIGHTBOX_SHORTCUTS = {
   '=': zoomIn,
   '-': zoomOut,
   _: zoomOut,
-  0: zoomToFit
+  0: zoomToFit,
+  ' ': toggleVideo,
+  m: toggleMute
 };
 
 const liveUpdates = createLiveUpdates({
@@ -47,6 +50,8 @@ async function refreshLibrary(expected) {
   const { root } = state;
   await loadLibrary();
   if (state.root === root) return refresh(expected, [lastItemInView(), openItem()].filter(Boolean));
+  if (root) clearFilters();
+  renderFolderTree();
   await reload();
   return state.error === null;
 }
@@ -55,6 +60,8 @@ function onKeyDown(event) {
   if (event.defaultPrevented) return;
   const { key } = event;
   const isTyping = event.target.matches?.('input, textarea') ?? false;
+  const pressesFocused = key === ' ' && event.target.closest?.('button, a, video');
+  if (pressesFocused) return;
   const hasModifier = event.metaKey || event.ctrlKey || event.altKey;
   if (isLightboxOpen()) {
     const action = LIGHTBOX_KEYS[key]
@@ -71,15 +78,7 @@ function onKeyDown(event) {
   }
 }
 
-function offerPhoneApp() {
-  if (!/Android/i.test(navigator.userAgent)) return;
-  const link = document.getElementById('app-link');
-  link.href = `diascope://open?address=${encodeURIComponent(location.origin)}`;
-  link.hidden = false;
-}
-
 function init() {
-  offerPhoneApp();
   initTheme();
   initSidebar();
   initDetails();

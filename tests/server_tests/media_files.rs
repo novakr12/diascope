@@ -39,7 +39,7 @@ async fn versioned_thumbnails_are_cached_for_good() {
     let fixture = Fixture::start().await;
     let photo_id = media_id(PHOTO_REL);
     let url = format!("/api/thumb/{photo_id}?size=sm&v=123");
-    let immutable = "public, max-age=31536000, immutable";
+    let immutable = "private, max-age=31536000, immutable";
 
     let response = fixture.get(&url).await;
     assert_eq!(response.status, 200);

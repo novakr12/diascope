@@ -227,6 +227,42 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_the_same_in_every_app() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/same_everywhere.json")).unwrap();
+        for case in cases["folders"].as_array().unwrap() {
+            let folders: Vec<(&str, usize)> = case["in"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let path = entry[0].as_str().unwrap();
+                    let count = entry[1].as_u64().unwrap() as usize;
+                    (path, count)
+                })
+                .collect();
+            let tree = tree_of(&folders);
+            let rows: Vec<(usize, String, String)> = tree
+                .rows()
+                .iter()
+                .map(|row| (row.depth, row.path.clone(), row.count.clone()))
+                .collect();
+            let wanted: Vec<(usize, String, String)> = case["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let depth = row[0].as_u64().unwrap() as usize;
+                    let path = row[1].as_str().unwrap().to_owned();
+                    let count = format::count(row[2].as_u64().unwrap() as usize);
+                    (depth, path, count)
+                })
+                .collect();
+            assert_eq!(rows, wanted);
+        }
+    }
+
+    #[test]
     fn selecting_a_folder_opens_the_way_to_it() {
         let mut tree = tree_of(&[("a", 9), ("a/b", 9), ("a/b/c", 9), ("a/b/c/d", 9)]);
         tree.toggle("a");

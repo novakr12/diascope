@@ -4,13 +4,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use chrono::{Local, Offset, TimeZone};
 use exif::{Exif, Field as ExifField, In, Reader as ExifReader, Tag, Value as ExifValue};
 use serde_json::Value as Json;
 
 use super::command::run_command_with_timeout;
 use super::walk::FoundFile;
 use crate::db::{MediaItem, MediaKind, media_id};
+use crate::thumbs::is_heif;
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -56,11 +56,11 @@ pub(super) fn build_item(root: &Path, file: &FoundFile) -> MediaItem {
 }
 
 fn wall_clock_time(unix_seconds: i64) -> i64 {
-    let moment = Local.timestamp_opt(unix_seconds, 0).single();
-    unix_seconds
-        + moment.map_or(0, |moment| {
-            i64::from(moment.offset().fix().local_minus_utc())
-        })
+    let Ok(ts) = jiff::Timestamp::from_second(unix_seconds) else {
+        return unix_seconds;
+    };
+    let offset = jiff::tz::TimeZone::system().to_offset(ts);
+    unix_seconds + i64::from(offset.seconds())
 }
 
 fn enrich_photo(item: &mut MediaItem, path: &Path) {
@@ -68,6 +68,9 @@ fn enrich_photo(item: &mut MediaItem, path: &Path) {
         apply_exif(item, &exif);
     }
 
+    if is_heif(path) {
+        item.orientation = 1;
+    }
     let (mut width, mut height) = probe_dimensions(path);
     if item.orientation >= 5 {
         // Orientations 5..=8 are rotated by 90 degrees, so the stored
@@ -233,6 +236,7 @@ fn apply_probe(item: &mut MediaItem, probe: &Json) {
     });
     if let Some(video) = video {
         let (mut width, mut height) = (json_u32(&video["width"]), json_u32(&video["height"]));
+        width = (f64::from(width) * pixel_shape(video)).round() as u32;
         if is_sideways(video) {
             std::mem::swap(&mut width, &mut height);
         }
@@ -244,6 +248,19 @@ fn apply_probe(item: &mut MediaItem, probe: &Json) {
     item.duration_ms = item
         .duration_ms
         .or_else(|| json_millis(&probe["format"]["duration"]));
+}
+
+pub fn video_length(path: &Path) -> Option<u64> {
+    json_millis(&ffprobe(path)?["format"]["duration"])
+}
+
+fn pixel_shape(video: &Json) -> f64 {
+    let shape = video["sample_aspect_ratio"].as_str().unwrap_or_default();
+    let parts = shape.split_once(':');
+    match parts.map(|(width, height)| (width.parse::<f64>(), height.parse::<f64>())) {
+        Some((Ok(width), Ok(height))) if width > 0.0 && height > 0.0 => width / height,
+        _ => 1.0,
+    }
 }
 
 fn is_sideways(video: &Json) -> bool {
@@ -409,10 +426,18 @@ mod tests {
         let mut upside_down = video.clone();
         upside_down["side_data_list"] = json!([{ "rotation": 180 }]);
 
+        let mut stretched = portrait.clone();
+        stretched["width"] = json!(1440);
+        stretched["sample_aspect_ratio"] = json!("4:3");
+        let mut unknown = video.clone();
+        unknown["sample_aspect_ratio"] = json!("0:1");
+
         let streams = |video: Json| json!({ "streams": [cover, sound, video] });
         assert_eq!(with_probe(streams(video)), (1920, 1080, Some(2500)));
         assert_eq!(with_probe(streams(portrait)), (1080, 1920, Some(2500)));
         assert_eq!(with_probe(streams(upside_down)), (1920, 1080, Some(2500)));
+        assert_eq!(with_probe(streams(stretched)), (1080, 1920, Some(2500)));
+        assert_eq!(with_probe(streams(unknown)), (1920, 1080, Some(2500)));
 
         let container = json!({ "streams": [cover], "format": { "duration": "61.0" } });
         assert_eq!(with_probe(container), (0, 0, Some(61_000)));

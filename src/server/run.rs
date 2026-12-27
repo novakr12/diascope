@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use super::listener::serve_until;
 use super::state::AppState;
 use super::{bind_with_fallback, build_router};
-use crate::config::Config;
+use crate::config::{Config, update_settings};
 use crate::share::detect_share_urls;
 
 pub async fn serve(config: Config) -> Result<(), String> {
@@ -31,20 +31,30 @@ pub async fn serve(config: Config) -> Result<(), String> {
     }
 
     tokio::select! {
-        result = serve_until(listener, build_router(state), CancellationToken::new()) => {
+        result = serve_until(listener, build_router(state), None, CancellationToken::new()) => {
             result.map_err(|err| format!("server error: {err}"))
         }
         () = shutdown_signal() => Ok(()),
     }
 }
 
-/// Start the LAN / Tailscale listener, reporting the URLs it is reachable at.
+/// Start the LAN / Tailscale listener, reporting the tokenized URLs it is
+/// reachable at.
 async fn announce_share(state: &AppState) {
     match state.enable_share().await {
-        Ok(port) => {
-            for share in detect_share_urls(port) {
+        Ok(session) => {
+            let urls = detect_share_urls(&session);
+            if urls.is_empty() {
+                println!(
+                    "diascope: no LAN or Tailscale address found, put this computer's address in {}",
+                    session.link("ADDRESS")
+                );
+            }
+            for share in urls {
                 println!("diascope: sharing at {} ({})", share.url, share.label);
             }
+            let key = state.share_key();
+            update_settings(move |settings| settings.share_key = key).await;
         }
         Err(err) => eprintln!("diascope: cannot share on the local network: {err}"),
     }

@@ -9,9 +9,23 @@ use diascope::db::Db;
 use diascope::scanner::Scanner;
 use diascope::server::{AppState, build_router};
 use diascope::thumbs::ThumbCache;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{
+    CryptoProvider, verify_tls12_signature, verify_tls13_signature,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{
+    self, CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme,
+    SupportedProtocolVersion,
+};
 
 pub use crate::temp_dir::TempDir;
 
@@ -162,6 +176,81 @@ pub async fn send_request(
     parse_response(&raw.expect("request timed out"))
 }
 
+/// Accepts only the certificate the share link names, like the phone app.
+#[derive(Debug)]
+struct Pinned(String, Arc<CryptoProvider>);
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let hash = Sha256::digest(certificate);
+        let hash: String = hash[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if hash == self.0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        verify_tls12_signature(message, certificate, signature, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        verify_tls13_signature(message, certificate, signature, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+pub async fn encrypt(
+    stream: TcpStream,
+    cert: &str,
+    version: &'static SupportedProtocolVersion,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[version])
+        .expect("TLS version")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned(cert.to_owned(), provider)))
+        .with_no_client_auth();
+    let name = ServerName::try_from("diascope").expect("name");
+    TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await
+}
+
+pub async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> RawResponse {
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+    parse_response(&raw)
+}
+
 pub async fn open_request(
     addr: SocketAddr,
     method: &str,
@@ -212,8 +301,12 @@ pub struct EventReader(BufReader<TcpStream>);
 
 impl EventReader {
     pub async fn open(addr: SocketAddr) -> Self {
+        Self::open_with(addr, &[]).await
+    }
+
+    pub async fn open_with(addr: SocketAddr, headers: &[(&str, &str)]) -> Self {
         Self(BufReader::new(
-            open_request(addr, "GET", "/api/events", &[]).await,
+            open_request(addr, "GET", "/api/events", headers).await,
         ))
     }
 

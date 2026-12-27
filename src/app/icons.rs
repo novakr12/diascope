@@ -30,6 +30,9 @@ pub enum Icon {
     Details,
     Copy,
     Play,
+    Pause,
+    Volume,
+    Mute,
 }
 
 impl Icon {
@@ -89,6 +92,15 @@ impl Icon {
                 <path d="M15 6.2V5.4A2.4 2.4 0 0 0 12.6 3H5.4A2.4 2.4 0 0 0 3 5.4v7.2A2.4 2.4 0 0 0 5.4 15h.8"/>"#,
             ),
             Self::Play => (1.2, r##"<path d="M9 5.6 19 12 9 18.4z" fill="#fff"/>"##),
+            Self::Pause => (2.0, r#"<path d="M8 5.5v13M16 5.5v13"/>"#),
+            Self::Volume => (
+                1.8,
+                r#"<path d="M5 9.5h3.5L13 5.8v12.4L8.5 14.5H5zM16.5 9a4.5 4.5 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/>"#,
+            ),
+            Self::Mute => (
+                1.8,
+                r#"<path d="M5 9.5h3.5L13 5.8v12.4L8.5 14.5H5zM16.5 9.5l5 5M21.5 9.5l-5 5"/>"#,
+            ),
         }
     }
 }
@@ -212,7 +224,7 @@ impl<'a, Message: 'a> From<Symbol> for Element<'a, Message> {
 mod tests {
     use super::*;
 
-    const ICONS: [Icon; 17] = [
+    const ICONS: [Icon; 20] = [
         Icon::Menu,
         Icon::Brand,
         Icon::Search,
@@ -230,6 +242,9 @@ mod tests {
         Icon::Details,
         Icon::Copy,
         Icon::Play,
+        Icon::Pause,
+        Icon::Volume,
+        Icon::Mute,
     ];
 
     fn pixels(handle: &Handle) -> (u32, u32, &[u8]) {

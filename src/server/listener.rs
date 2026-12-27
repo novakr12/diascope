@@ -2,16 +2,25 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
-use axum::serve::Listener;
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tokio_util::either::Either;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::config::PORT_FALLBACK_SPAN;
 
 pub(super) const SHARE_HOST: &str = "0.0.0.0";
+const TLS_HANDSHAKE: u8 = 0x16;
+const MOST_STARTING: usize = 64;
+const START_LIMIT: Duration = Duration::from_secs(5);
 
 /// Bind a listener, optionally walking forward when the port is taken.
 ///
@@ -49,39 +58,92 @@ pub async fn bind_with_fallback(
     Err(last_error)
 }
 
+/// Serve `app` until `stop`. With `tls` the same port takes encrypted and plain
+/// connections, told apart by their first byte.
 pub(crate) async fn serve_until(
     listener: TcpListener,
     app: Router,
+    tls: Option<TlsAcceptor>,
     stop: CancellationToken,
 ) -> io::Result<()> {
     let listener = StoppableListener {
         listener,
+        tls,
+        starting: JoinSet::new(),
         stop: stop.clone(),
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stop.cancelled_owned())
-        .await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<IsEncrypted>(),
+    )
+    .with_graceful_shutdown(stop.cancelled_owned())
+    .await
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IsEncrypted(pub bool);
+
+impl Connected<IncomingStream<'_, StoppableListener>> for IsEncrypted {
+    fn connect_info(stream: IncomingStream<'_, StoppableListener>) -> Self {
+        Self(matches!(stream.io(), Either::Left(_)))
+    }
+}
+
+type Connection = Either<Box<TlsStream<StoppableStream>>, StoppableStream>;
 
 struct StoppableListener {
     listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    starting: JoinSet<Option<(Connection, SocketAddr)>>,
     stop: CancellationToken,
 }
 
 impl Listener for StoppableListener {
-    type Io = StoppableStream;
+    type Io = Connection;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (stream, addr) = Listener::accept(&mut self.listener).await;
-        let _ = stream.set_nodelay(true);
-        let stopped = Box::pin(self.stop.clone().cancelled_owned());
-        (StoppableStream { stream, stopped }, addr)
+        loop {
+            tokio::select! {
+                Some(started) = self.starting.join_next() => {
+                    if let Ok(Some(connection)) = started {
+                        return connection;
+                    }
+                }
+                (stream, addr) = Listener::accept(&mut self.listener),
+                    if self.starting.len() < MOST_STARTING =>
+                {
+                    let _ = stream.set_nodelay(true);
+                    let stop = self.stop.clone();
+                    let Some(tls) = self.tls.clone() else {
+                        return (Either::Right(StoppableStream::new(stream, stop)), addr);
+                    };
+                    self.starting.spawn(async move {
+                        let started = tokio::time::timeout(START_LIMIT, start(stream, tls, stop));
+                        Some((started.await.ok()?.ok()?, addr))
+                    });
+                }
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
     }
+}
+
+async fn start(
+    stream: TcpStream,
+    tls: TlsAcceptor,
+    stop: CancellationToken,
+) -> io::Result<Connection> {
+    let mut first = [0];
+    stream.peek(&mut first).await?;
+    let stream = StoppableStream::new(stream, stop);
+    if first[0] != TLS_HANDSHAKE {
+        return Ok(Either::Right(stream));
+    }
+    Ok(Either::Left(Box::new(tls.accept(stream).await?)))
 }
 
 struct StoppableStream {
@@ -90,6 +152,11 @@ struct StoppableStream {
 }
 
 impl StoppableStream {
+    fn new(stream: TcpStream, stop: CancellationToken) -> Self {
+        let stopped = Box::pin(stop.cancelled_owned());
+        Self { stream, stopped }
+    }
+
     fn is_stopped(&mut self, cx: &mut Context<'_>) -> bool {
         self.stopped.as_mut().poll(cx).is_ready()
     }

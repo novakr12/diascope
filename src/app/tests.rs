@@ -75,7 +75,7 @@ fn photos(range: Range<u64>) -> Vec<TimelineItem> {
         .collect()
 }
 
-fn answer(app: &mut App, items: Vec<TimelineItem>) {
+pub fn answer(app: &mut App, items: Vec<TimelineItem>) {
     let _ = app.update(Message::TimelineLoaded(app.load_number, Ok(items)));
 }
 

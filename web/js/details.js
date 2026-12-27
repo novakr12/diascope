@@ -2,7 +2,9 @@ import { $, el, copyIcon } from './dom.js';
 import { fetchJSON } from './api.js';
 import { showToast } from './toast.js';
 import { copyText } from './clipboard.js';
-import { describeFullDate, formatBytes, formatDuration } from './format.js';
+import {
+  cameraName, describeFullDate, formatBytes, formatDuration, formatResolution
+} from './format.js';
 
 const lightbox = $('lightbox');
 const panel = $('lb-panel');
@@ -53,15 +55,8 @@ function exifGroup(title, rows) {
 
 function mediaRows(item) {
   const rows = [dtRow('Captured', describeFullDate(item))];
-
-  const width = Number(item.width) || 0;
-  const height = Number(item.height) || 0;
-  if (width > 0 && height > 0) {
-    const megapixels = (width * height) / 1000000;
-    let resolution = `${width.toLocaleString()} × ${height.toLocaleString()}`;
-    if (megapixels >= 0.1) resolution += ` · ${megapixels.toFixed(megapixels < 10 ? 1 : 0)} MP`;
-    rows.push(dtRow('Resolution', resolution));
-  }
+  const resolution = formatResolution(Number(item.width), Number(item.height));
+  if (resolution) rows.push(dtRow('Resolution', resolution));
   if (item.kind === 'video' && Number(item.duration_ms) > 0) {
     rows.push(dtRow('Duration', formatDuration(item.duration_ms)));
   }
@@ -69,15 +64,6 @@ function mediaRows(item) {
     rows.push(dtRow('Size', formatBytes(item.size_bytes)));
   }
   return rows;
-}
-
-function cameraName(item) {
-  const make = typeof item.camera_make === 'string' ? item.camera_make.trim() : '';
-  const model = typeof item.camera_model === 'string' ? item.camera_model.trim() : '';
-  if (make && model) {
-    return model.toLowerCase().startsWith(make.toLowerCase()) ? model : `${make} ${model}`;
-  }
-  return model || make;
 }
 
 function cameraRows(item) {
@@ -88,7 +74,7 @@ function cameraRows(item) {
   if (item.focal_length) rows.push(dtRow('Focal length', String(item.focal_length)));
   if (item.aperture) rows.push(dtRow('Aperture', String(item.aperture)));
   if (item.exposure) rows.push(dtRow('Shutter', String(item.exposure)));
-  if (Number(item.iso) > 0) rows.push(dtRow('ISO', `ISO ${Number(item.iso)}`));
+  if (Number(item.iso) > 0) rows.push(dtRow('ISO', String(Number(item.iso))));
   return rows;
 }
 

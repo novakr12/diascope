@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 
 pub use command::run_command_with_timeout;
 use metadata::build_item;
+pub use metadata::video_length;
 use walk::{
     FolderId, FoundFile, Listings, folder_id, is_hard_linked, is_listed, outermost, rel_path_of,
     walk,
@@ -31,7 +32,9 @@ use walk::{
 use crate::db::{Db, Fingerprints, LibraryStats, MediaItem, MediaKind};
 
 /// File extensions treated as photos (case-insensitive, without the dot).
-pub const PHOTO_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
+pub const PHOTO_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif",
+];
 /// File extensions treated as videos (case-insensitive, without the dot).
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv"];
 
@@ -362,6 +365,18 @@ mod tests {
     fn maps_extensions_case_insensitively() {
         assert_eq!(
             kind_for_path(Path::new("a/b/IMG.JPG")),
+            Some(MediaKind::Photo)
+        );
+        assert_eq!(
+            kind_for_path(Path::new("a/b/IMG.heic")),
+            Some(MediaKind::Photo)
+        );
+        assert_eq!(
+            kind_for_path(Path::new("a/b/IMG.HEIF")),
+            Some(MediaKind::Photo)
+        );
+        assert_eq!(
+            kind_for_path(Path::new("a/b/IMG.avif")),
             Some(MediaKind::Photo)
         );
         assert_eq!(kind_for_path(Path::new("clip.MoV")), Some(MediaKind::Video));

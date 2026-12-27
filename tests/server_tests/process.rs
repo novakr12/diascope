@@ -89,6 +89,20 @@ fn sharing_leaves_the_port_of_the_server_alone() {
 }
 
 #[test]
+fn the_share_link_stays_the_same_after_a_restart() {
+    let base = TempDir::new();
+    let home = base.path().join("home");
+    let settings = home.join("config/diascope/config.json");
+    let key = || {
+        let _server = ServerProcess::start_with(base.path(), &home, &["--share"]);
+        let settings = std::fs::read_to_string(&settings).expect("settings");
+        let (_, key) = settings.split_once("\"share_key\": ").expect("key");
+        key.to_owned()
+    };
+    assert_eq!(key(), key());
+}
+
+#[test]
 fn a_file_or_a_broken_name_is_refused_as_library() {
     use std::os::unix::ffi::OsStrExt;
 

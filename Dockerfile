@@ -21,9 +21,9 @@ RUN find src web -type f -exec touch {} + \
 
 FROM debian:trixie-slim
 
-# ffmpeg makes the video thumbnails. Without it they are placeholder cards.
+# ffmpeg makes the video thumbnails, libheif-examples reads HEIC and AVIF photos.
 RUN apt-get update \
- && apt-get install --yes --no-install-recommends ffmpeg \
+ && apt-get install --yes --no-install-recommends ffmpeg libheif-examples \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin diascope \
@@ -35,11 +35,11 @@ COPY --from=builder /build/target/release/diascope /usr/local/bin/diascope
 USER diascope
 
 ENV DIASCOPE_HOST=0.0.0.0 \
-    DIASCOPE_PORT=8090 \
+    DIASCOPE_PORT=8420 \
     DIASCOPE_DIR=/photos \
     DIASCOPE_CACHE_DIR=/cache
 
-EXPOSE 8090
+EXPOSE 8420
 
 VOLUME ["/photos", "/cache"]
 

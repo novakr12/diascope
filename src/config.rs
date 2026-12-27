@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use crate::share::ShareKey;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Binary name, used in help and version output.
@@ -50,6 +51,8 @@ pub struct Config {
     pub share_lan: bool,
     /// Preferred port for the LAN / Tailscale share listener.
     pub share_port: u16,
+    /// Key and certificate of the share, kept until sharing is switched off.
+    pub share_key: Option<ShareKey>,
 }
 
 /// What the command line asked for.
@@ -73,6 +76,9 @@ pub struct AppSettings {
     pub share_lan: bool,
     /// Preferred port for the LAN share listener.
     pub share_port: u16,
+    /// Key and certificate of the share, kept until sharing is switched off.
+    #[serde(deserialize_with = "key_or_none")]
+    pub share_key: Option<ShareKey>,
     /// Colours of the desktop window.
     pub theme: Option<ThemeChoice>,
 }
@@ -83,6 +89,7 @@ impl Default for AppSettings {
             root_dir: None,
             share_lan: false,
             share_port: DEFAULT_SHARE_PORT,
+            share_key: None,
             theme: None,
         }
     }
@@ -298,6 +305,7 @@ fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
         explicit_port,
         share_lan,
         share_port,
+        share_key: settings.share_key,
     })
 }
 
@@ -348,6 +356,12 @@ pub fn settings_path() -> PathBuf {
     base.join(APP_NAME).join("config.json")
 }
 
+/// A damaged key must not cost the other settings.
+fn key_or_none<'de, D: Deserializer<'de>>(saved: D) -> Result<Option<ShareKey>, D::Error> {
+    let saved = serde_json::Value::deserialize(saved)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
 /// Load the persisted settings, falling back to defaults.
 pub fn load_settings() -> AppSettings {
     let path = settings_path();
@@ -383,7 +397,8 @@ pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
     Ok(())
 }
 
-pub async fn update_settings(change: impl FnOnce(&mut AppSettings) + Send + 'static) {
+/// Whether the change could be saved.
+pub async fn update_settings(change: impl FnOnce(&mut AppSettings) + Send + 'static) -> bool {
     static SAVING: Mutex<()> = Mutex::new(());
     let saved = tokio::task::spawn_blocking(move || {
         let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -392,9 +407,11 @@ pub async fn update_settings(change: impl FnOnce(&mut AppSettings) + Send + 'sta
         save_settings(&settings)
     })
     .await;
-    if let Err(err) = saved.unwrap_or_else(|err| Err(io::Error::other(err))) {
+    let saved = saved.unwrap_or_else(|err| Err(io::Error::other(err)));
+    if let Err(err) = &saved {
         eprintln!("diascope: cannot save settings: {err}");
     }
+    saved.is_ok()
 }
 
 fn next_value(
@@ -580,5 +597,14 @@ mod tests {
         };
         let config = resolve(headless, settings).expect("config");
         assert!(!config.share_lan);
+    }
+
+    #[test]
+    fn a_damaged_share_key_does_not_cost_the_other_settings() {
+        for key in ["{}", "\"abc\"", "null", "{\"token\": 1}"] {
+            let saved = format!("{{\"share_port\": 9000, \"share_key\": {key}}}");
+            let settings: AppSettings = serde_json::from_str(&saved).expect(key);
+            assert_eq!((settings.share_port, settings.share_key), (9000, None));
+        }
     }
 }

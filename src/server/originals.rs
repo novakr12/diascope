@@ -201,6 +201,9 @@ fn mime_for_path(path: &Path) -> &'static str {
         "gif" => "image/gif",
         "bmp" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
@@ -296,6 +299,12 @@ mod tests {
     #[test]
     fn maps_mime_types() {
         assert_eq!(mime_for_path(Path::new("a/b.JPG")), "image/jpeg");
+        assert_eq!(mime_for_path(Path::new("a/b.avif")), "image/avif");
+        assert_eq!(mime_for_path(Path::new("a/b.AVIF")), "image/avif");
+        assert_eq!(mime_for_path(Path::new("a/b.heic")), "image/heic");
+        assert_eq!(mime_for_path(Path::new("a/b.HEIC")), "image/heic");
+        assert_eq!(mime_for_path(Path::new("a/b.heif")), "image/heif");
+        assert_eq!(mime_for_path(Path::new("a/b.HEIF")), "image/heif");
         assert_eq!(mime_for_path(Path::new("clip.mov")), "video/quicktime");
         assert_eq!(
             mime_for_path(Path::new("notes.txt")),

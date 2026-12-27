@@ -98,8 +98,8 @@ export class Gallery {
       .map(({ id, box }) => ({ id, left: box.left, top: box.top, width: box.width, height: box.height })));
   }
 
-  async open(name) {
-    await this.tile(name).click();
+  async open(name, kind = 'Photo') {
+    await this.page.getByRole('button', { name: `${kind}: ${name}`, exact: true }).click();
     await expect(this.lightbox).toHaveClass(/is-visible/);
   }
 }

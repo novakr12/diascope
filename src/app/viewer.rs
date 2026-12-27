@@ -25,7 +25,8 @@ use super::Message;
 use super::motion::{Motion, between};
 use super::thumbnails::resized;
 
-const HIGHEST_ZOOM: f32 = 6.0;
+const LEAST_HIGHEST_ZOOM: f32 = 6.0;
+const LARGEST_PIXEL: f32 = 2.0;
 const TOGGLED_ZOOM: f32 = 2.5;
 pub const ZOOM_STEP: f32 = 1.35;
 const DRAG_DISTANCE: f32 = 4.0;
@@ -198,6 +199,12 @@ impl Viewer {
         self.stage
     }
 
+    pub fn video_size(&self) -> (u32, u32) {
+        let size = self.shown_size(1.0) * self.scale;
+        let edge = |edge: f32| (edge.round() as u32).max(1);
+        (edge(size.width), edge(size.height))
+    }
+
     pub fn resize(&mut self, stage: Size, scale: f32) {
         self.stage = stage;
         self.scale = scale;
@@ -236,9 +243,14 @@ impl Viewer {
         Vector::new(pan.x.clamp(-x, x), pan.y.clamp(-y, y))
     }
 
+    fn highest_zoom(&self) -> f32 {
+        let fitted = self.shown_size(1.0).width;
+        LEAST_HIGHEST_ZOOM.max(LARGEST_PIXEL * self.natural_size().width / fitted)
+    }
+
     pub fn zoom_to(&mut self, scale: f32, at: Vector) {
         self.stop_zooming();
-        let scale = scale.clamp(1.0, HIGHEST_ZOOM);
+        let scale = scale.clamp(1.0, self.highest_zoom());
         let scale = if scale < 1.03 { 1.0 } else { scale };
         let ratio = scale / self.zoom.scale;
         let pan = at - (at - self.zoom.pan) * ratio;
@@ -463,6 +475,7 @@ fn draw_area(
 
 pub struct Stage<'a> {
     pub viewer: &'a Viewer,
+    pub video: Option<Handle>,
     pub preview: Option<Handle>,
     pub scale: f32,
 }
@@ -514,7 +527,11 @@ impl Stage<'_> {
         if !drag.has_moved {
             let photo =
                 self.viewer.place() * (1.0 / self.scale) + (bounds.position() - Point::ORIGIN);
-            if !photo.contains(drag.start) && state.opened.elapsed() > DOUBLE_CLICK {
+            if photo.contains(drag.start) {
+                if self.viewer.item.is_video {
+                    shell.publish(Message::VideoToggle);
+                }
+            } else if state.opened.elapsed() > DOUBLE_CLICK {
                 shell.publish(Message::CloseViewer);
             }
         } else if drag.finger.is_some()
@@ -587,7 +604,7 @@ impl Widget<Message, Theme, Renderer> for Stage<'_> {
                 };
                 let click = Click::new(point, mouse::Button::Left, state.last_click);
                 state.last_click = Some(click);
-                if click.kind() == click::Kind::Double {
+                if click.kind() == click::Kind::Double && !self.viewer.item.is_video {
                     state.drag = None;
                     shell.publish(Message::ToggleZoom(from_middle(point)));
                 } else {
@@ -656,14 +673,13 @@ impl Widget<Message, Theme, Renderer> for Stage<'_> {
                 ..renderer::Quad::default()
             };
             renderer.fill_quad(background, STAGE_COLOR);
-            let shown = match (self.viewer.frame(), &self.preview) {
-                (Some(frame), _) => Some(frame),
-                (None, Some(preview)) => Some(Frame {
-                    handle: preview.clone(),
-                    place: self.viewer.place(),
-                }),
-                (None, None) => None,
+            let whole = |handle: &Handle| Frame {
+                handle: handle.clone(),
+                place: self.viewer.place(),
             };
+            let shown = (self.video.as_ref().map(whole))
+                .or_else(|| self.viewer.frame())
+                .or_else(|| self.preview.as_ref().map(whole));
             let (moved, last) = self.viewer.slide.as_ref().map_or((0.0, None), |slide| {
                 let whole = (bounds.width + SLIDE_GAP) * self.scale * slide.direction;
                 let moved = (whole * (1.0 - slide.motion.share())).round();
@@ -766,11 +782,19 @@ mod tests {
         assert_eq!(last, TOGGLED_ZOOM);
         assert!(!viewer.is_moving());
 
+        viewer.zoom_smoothly(20.0, at);
         viewer.zoom_smoothly(2.0, at);
-        viewer.zoom_smoothly(2.0, at);
-        assert_eq!(viewer.target().scale, HIGHEST_ZOOM);
+        assert_eq!(viewer.target().scale, viewer.highest_zoom());
         viewer.zoom_to(1.5, at);
         assert_eq!((viewer.zoom.scale, viewer.is_moving()), (1.5, false));
+    }
+
+    #[test]
+    fn a_long_screenshot_can_be_read() {
+        let mut viewer = viewer(photo(1, 1080, 20_000));
+        viewer.zoom_to(1000.0, Vector::ZERO);
+        let shown = viewer.place().width;
+        assert!((shown - 2160.0).abs() < 1.0, "{shown}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! and are keyed by `id`, `mtime_ns` and the requested size, so an edited file
 //! gets a fresh thumbnail automatically.
 
+mod heif;
 mod photo;
 mod video;
 
@@ -21,6 +22,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::db::{MediaItem, MediaKind};
 use crate::scanner::lock_unpoisoned;
 use photo::Photo;
+pub(crate) use photo::is_heif;
+pub use video::SQUARE_PIXELS;
 
 /// MIME type of generated thumbnails.
 pub const JPEG_MIME: &str = "image/jpeg";

@@ -1,11 +1,12 @@
 use diascope::db::{MediaItem, TimelineItem};
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, column, container, opaque, row, stack, text};
+use iced::widget::{Space, button, column, container, opaque, row, slider, stack, text};
 use iced::{Alignment, Color, Element, Font, Length, Vector};
 
 use super::{PHOTO_BAR, medium, name_line, rule, scroll_area, semibold, tip};
 use crate::app::icons::{Icon, symbol};
 use crate::app::theme::{self, VIEWER};
+use crate::app::video::VideoPlayer;
 use crate::app::viewer::{Stage, Viewer};
 use crate::app::{App, Message, format};
 
@@ -14,15 +15,22 @@ const LABEL_WIDTH: f32 = 84.0;
 
 impl App {
     pub(super) fn photo_page<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
+        let stage = Stage {
+            viewer,
+            video: self.video.as_ref().and_then(|video| video.frame.clone()),
+            preview: self.preview_of(viewer.item),
+            scale: self.scale,
+        };
+        let footer: Option<Element<'a, Message>> = if viewer.item.is_video {
+            self.video_controls(viewer)
+        } else {
+            Some(self.position_label(viewer))
+        };
         let layers = stack![
-            Stage {
-                viewer,
-                preview: self.preview_of(viewer.item),
-                scale: self.scale,
-            },
-            self.photo_note(viewer),
+            stage,
             self.step_buttons(viewer),
-            self.position_label(viewer),
+            footer,
+            self.photo_note(viewer),
         ];
         let details = viewer.has_details.then(|| self.details(viewer));
         let page = column![self.photo_bar(viewer), rule(VIEWER), row![layers, details]];
@@ -105,14 +113,23 @@ impl App {
 
     fn photo_note<'a>(&self, viewer: &'a Viewer) -> Option<Element<'a, Message>> {
         let note: Element<'_, Message> = if viewer.item.is_video {
+            if self.video.as_ref().is_some_and(VideoPlayer::is_on) {
+                return None;
+            }
             let play = symbol(Icon::Play, 32.0, self.scale);
             let play = button(container(play).center(Length::Fill))
                 .width(72)
                 .height(72)
                 .padding(0)
                 .style(theme::floating_button(36.0))
-                .on_press(Message::OpenWithSystem);
-            let hint = on_photo("Opens in your video player".to_owned(), VIEWER.text);
+                .on_press(Message::VideoToggle);
+            let hint = self
+                .video
+                .as_ref()
+                .and_then(|video| video.error.as_deref())
+                .unwrap_or("Play video (Space)")
+                .to_owned();
+            let hint = on_photo(hint, VIEWER.text);
             column![play, hint]
                 .spacing(14)
                 .align_x(Alignment::Center)
@@ -188,6 +205,94 @@ impl App {
             .into()
     }
 
+    fn video_controls<'a>(&'a self, viewer: &'a Viewer) -> Option<Element<'a, Message>> {
+        if !viewer.item.is_video {
+            return None;
+        }
+        let video = self.video.as_ref()?;
+        let ready = video.has_source();
+        let tool =
+            |icon, hint, is_on, message| self.icon_button(icon, hint, VIEWER, is_on, message);
+        let play_icon = if video.is_on() {
+            Icon::Pause
+        } else {
+            Icon::Play
+        };
+        let play_hint = if video.is_on() {
+            "Pause (Space)"
+        } else {
+            "Play (Space)"
+        };
+        let mute_icon = if video.is_muted {
+            Icon::Mute
+        } else {
+            Icon::Volume
+        };
+        let mute_hint = if video.is_muted {
+            "Unmute (M)"
+        } else {
+            "Mute (M)"
+        };
+        let scrub = (video.duration_ms > 0).then(|| {
+            let end = video.duration_ms as f64;
+            let position = (video.position_ms as f64).min(end);
+            slider(0.0..=end, position, |position| {
+                Message::VideoScrub(position as u64)
+            })
+            .on_release(Message::VideoSeek)
+        });
+        let scrub = container(scrub).width(Length::Fill);
+        let clock = text(format!(
+            "{} / {}",
+            format::duration(video.position_ms),
+            format::duration(video.duration_ms),
+        ))
+        .size(11.5)
+        .font(Font::MONOSPACE)
+        .color(VIEWER.muted);
+        let bar = row![
+            tool(
+                play_icon,
+                play_hint,
+                video.is_on(),
+                ready.then_some(Message::VideoToggle)
+            ),
+            clock,
+            scrub,
+            tool(
+                mute_icon,
+                mute_hint,
+                video.is_muted,
+                ready.then_some(Message::VideoMute)
+            ),
+            tool(
+                Icon::OpenWithSystem,
+                "Open in your video player (Enter)",
+                false,
+                Some(Message::OpenWithSystem)
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let pill = opaque(
+            container(bar)
+                .max_width(560.0)
+                .padding([6, 12])
+                .style(theme::outlined(
+                    Color::from_rgba8(14, 14, 16, 0.88),
+                    VIEWER.line_strong,
+                    14.0,
+                )),
+        );
+        Some(
+            container(pill)
+                .center_x(Length::Fill)
+                .align_bottom(Length::Fill)
+                .padding(16)
+                .into(),
+        )
+    }
+
     fn details<'a>(&self, viewer: &'a Viewer) -> Element<'a, Message> {
         let groups = viewer.media.as_ref().map(|media| self.detail_groups(media));
         let groups = container(groups).padding(iced::padding::horizontal(16).bottom(16));
@@ -237,19 +342,15 @@ type Fact = (&'static str, Option<String>);
 fn facts_of(media: &MediaItem) -> [(&'static str, Vec<Fact>); 2] {
     let known = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
     let (width, height) = (media.width as usize, media.height as usize);
-    let resolution = (width > 0 && height > 0).then(|| {
-        let megapixels = (width * height) as f64 / 1e6;
-        let decimals = usize::from(megapixels < 10.0);
-        let size = format!("{} × {}", format::count(width), format::count(height));
-        format!("{size} · {megapixels:.decimals$} MP")
-    });
+    let part = |text: &Option<String>| text.clone().unwrap_or_default();
+    let camera = format::camera(&part(&media.camera_make), &part(&media.camera_model));
     let duration = media.duration_ms.filter(|ms| *ms > 0).map(format::duration);
     [
         (
             "Media",
             vec![
                 ("Captured", Some(format::full_date(media.taken_at))),
-                ("Resolution", resolution),
+                ("Resolution", format::resolution(width, height)),
                 ("Duration", duration),
                 ("Size", Some(format::bytes(media.size_bytes))),
             ],
@@ -257,7 +358,7 @@ fn facts_of(media: &MediaItem) -> [(&'static str, Vec<Fact>); 2] {
         (
             "Camera",
             vec![
-                ("Camera", camera_name(media)),
+                ("Camera", camera),
                 ("Lens", known(&media.lens_model)),
                 ("Focal length", known(&media.focal_length)),
                 ("Aperture", known(&media.aperture)),
@@ -269,17 +370,6 @@ fn facts_of(media: &MediaItem) -> [(&'static str, Vec<Fact>); 2] {
             ],
         ),
     ]
-}
-
-fn camera_name(media: &MediaItem) -> Option<String> {
-    let make = media.camera_make.as_deref().unwrap_or_default().trim();
-    let model = media.camera_model.as_deref().unwrap_or_default().trim();
-    let name = if model.to_lowercase().starts_with(&make.to_lowercase()) {
-        model.to_owned()
-    } else {
-        format!("{make} {model}").trim().to_owned()
-    };
-    (!name.is_empty()).then_some(name)
 }
 
 fn fact_line<'a>((label, value): Fact) -> Option<Element<'a, Message>> {

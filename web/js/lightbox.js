@@ -34,6 +34,7 @@ let imageUrl = '';
 let closeTimer = 0;
 let spinnerTimer = 0;
 let preloads = new Map();
+const withoutOriginal = new Set();
 let touch = null;
 
 export function isLightboxOpen() {
@@ -63,12 +64,18 @@ export function openLightbox(id) {
       return isOpen;
     });
   }
-  closeButton.focus({ preventScroll: true });
+  lightbox.focus({ preventScroll: true });
+  setPageInert(true);
+}
+
+function setPageInert(isInert) {
+  for (const node of document.querySelectorAll('.skip-link, #topbar, #sidebar, #content')) node.inert = isInert;
 }
 
 export function closeLightbox() {
   if (!isOpen) return;
   isOpen = false;
+  setPageInert(false);
   clearTimeout(closeTimer);
   clearStageAnimation();
   /* Pause rather than tear the video down: the current frame has to stay
@@ -144,11 +151,25 @@ function showVideo(item) {
   video.play().catch(() => {});
 }
 
+export function toggleVideo() {
+  if (current?.kind !== 'video') return;
+  if (video.paused) video.play().catch(() => {});
+  else video.pause();
+}
+
+export function toggleMute() {
+  if (current?.kind === 'video') video.muted = !video.muted;
+}
+
 function showPhoto(item) {
   stopVideo();
   video.hidden = true;
   image.hidden = false;
   image.alt = item.filename;
+  const isMeasured = item.width > 0 && item.height > 0;
+  image.classList.toggle('is-measured', isMeasured);
+  image.style.setProperty('--width', isMeasured ? item.width : null);
+  image.style.setProperty('--height', isMeasured ? item.height : null);
   setImage(thumbUrl(item, 'lg'));
 }
 
@@ -218,7 +239,9 @@ function onZoomChange() {
   updateCounter();
   /* Zooming in on a photo is a request for detail: swap the cached 1600px
      preview for the original file. */
-  if (isZoomed() && current.kind === 'photo') setImage(originalUrl(current));
+  if (!isZoomed() || current.kind !== 'photo') return;
+  const url = originalUrl(current);
+  if (!withoutOriginal.has(url)) setImage(url);
 }
 
 function onTouchEnd(event) {
@@ -252,8 +275,19 @@ export function initLightbox() {
   image.addEventListener('load', hideSpinner);
   image.addEventListener('error', () => {
     hideSpinner();
-    if (isOpen) showToast('Could not load photo');
+    if (!isOpen) return;
+    if (imageUrl === originalUrl(current)) {
+      withoutOriginal.add(imageUrl);
+      setImage(thumbUrl(current, 'lg'));
+    } else {
+      showToast('Could not load photo');
+    }
   });
-  initZoom({ onChange: onZoomChange });
+  video.addEventListener('error', () => {
+    if (isOpen && video.hasAttribute('src')) {
+      showToast('This video cannot be played here. Download it to open it in your video player.');
+    }
+  });
+  initZoom({ onChange: onZoomChange, widthOfPhoto: () => Number(current?.width) || 0 });
   bindSwipe();
 }

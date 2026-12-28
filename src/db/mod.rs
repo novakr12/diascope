@@ -204,7 +204,12 @@ impl Db {
     ///
     /// Used by the scanner to skip unchanged files without touching them.
     pub fn existing_fingerprints(&self) -> Result<Fingerprints, String> {
-        self.fingerprints("SELECT rel_path, size_bytes, mtime_ns FROM media", [])
+        self.fingerprints(
+            "SELECT rel_path, size_bytes, mtime_ns FROM media \
+             WHERE NOT (kind = 'photo' AND (width = 0 OR height = 0) \
+             AND (lower(filename) LIKE '%.heic' OR lower(filename) LIKE '%.heif' OR lower(filename) LIKE '%.avif'))",
+            [],
+        )
     }
 
     pub fn fingerprints_under(&self, rel_path: &str) -> Result<Fingerprints, String> {

@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use fast_image_resize::images::{TypedImage, TypedImageRef};
@@ -105,18 +106,18 @@ impl Photo {
             .then(|| Self::open_unscaled(self.path, self.size))
     }
 
-    pub fn render(&self, orientation: u16) -> Result<Vec<u8>, String> {
+    pub fn render(&self, orientation: u16, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         let encoder = JpegEncoder::new_with_quality(&mut bytes, self.size.jpeg_quality());
-        self.upright(orientation)?
+        self.upright(orientation, cancel)?
             .write_with_encoder(encoder)
             .map_err(|err| format!("cannot encode {}: {err}", self.path.display()))?;
         Ok(bytes)
     }
 
-    pub fn upright(&self, orientation: u16) -> Result<DynamicImage, String> {
+    pub fn upright(&self, orientation: u16, cancel: &AtomicBool) -> Result<DynamicImage, String> {
         let image = if self.heif {
-            super::heif::decode(&self.path, HEIF_TIMEOUT)?
+            super::heif::decode(&self.path, HEIF_TIMEOUT, cancel)?
         } else if self.scaled {
             self.decode_scaled()?
         } else {

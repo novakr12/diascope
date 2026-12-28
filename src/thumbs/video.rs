@@ -1,19 +1,27 @@
 use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::ThumbSize;
-use crate::scanner::run_command_with_timeout;
+use crate::scanner::run_command_cancellable;
 
 pub const SQUARE_PIXELS: &str = "scale=iw*sar:ih,setsar=1";
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(super) fn frame(source: &Path, size: ThumbSize) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn frame(
+    source: &Path,
+    size: ThumbSize,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Vec<u8>>> {
     let edge = size.max_edge();
     // Clips shorter than one second produce no frame at `-ss 1`, so retry at 0.
     for seek in ["1", "0"] {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-loglevel",
@@ -21,26 +29,32 @@ pub(super) fn frame(source: &Path, size: ThumbSize) -> io::Result<Option<Vec<u8>
             "-y",
             "-threads",
             "2",
-            "-ss",
-            seek,
-            "-i",
-        ])
-        .arg(source)
-        .args(["-frames:v", "1", "-vf"])
-        .arg(format!(
-            "{SQUARE_PIXELS},scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
-        ))
-        .args([
-            "-q:v",
-            "4",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
+            "-hwaccel",
+            "auto",
         ]);
+        if seek == "1" {
+            // Decode the keyframe before `seek` and nothing else: without this
+            // an 8K clip decodes every frame up to the seek target, which is
+            // most of the work of making a thumbnail.
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        cmd.args(["-ss", seek, "-i"])
+            .arg(source)
+            .args(["-frames:v", "1", "-vf"])
+            .arg(format!(
+                "{SQUARE_PIXELS},scale=w='min({edge},iw)':h='min({edge},ih)':flags=fast_bilinear:force_original_aspect_ratio=decrease"
+            ))
+            .args([
+                "-q:v",
+                "4",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]);
 
-        let output = run_command_with_timeout(cmd, FFMPEG_TIMEOUT)?;
+        let output = run_command_cancellable(cmd, FFMPEG_TIMEOUT, cancel)?;
         if output.status.success() && !output.stdout.is_empty() {
             return Ok(Some(output.stdout));
         }

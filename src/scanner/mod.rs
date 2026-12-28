@@ -21,9 +21,9 @@ use notify::RecommendedWatcher;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-pub use command::run_command_with_timeout;
+pub use command::{run_command_cancellable, run_command_with_timeout};
 use metadata::build_item;
-pub use metadata::video_length;
+pub use metadata::{video_length, video_rotation};
 use walk::{
     FolderId, FoundFile, Listings, folder_id, is_hard_linked, is_listed, outermost, rel_path_of,
     walk,

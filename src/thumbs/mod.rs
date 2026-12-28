@@ -12,12 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
 
 use fast_image_resize::FilterType;
 use image::RgbImage;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::db::{MediaItem, MediaKind};
 use crate::scanner::lock_unpoisoned;
@@ -137,6 +137,7 @@ impl ThumbCache {
             return Ok(thumb);
         }
 
+        let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let mut job = self.job(&dest).lock_owned().await;
         if let Some(outcome) = job.as_ref() {
             return outcome.clone();
@@ -145,18 +146,27 @@ impl ThumbCache {
             return Ok(thumb);
         }
 
-        let mut source = {
+        // `lg.jpg` is already upright and quick to decode, so a grid thumbnail
+        // does not need to open the slow HEIC or 8K video original at all.
+        let large_path = (size == ThumbSize::Sm).then(|| self.thumb_path(item, ThumbSize::Lg));
+        let (mut source, orientation) = {
             let (root, item) = (root_dir.to_path_buf(), item.clone());
-            blocking(move || Source::open(&root, &item, size)).await?
+            blocking(move || open_source(&root, &item, size, large_path)).await?
         };
+        let is_urgent = !matches!(size, ThumbSize::Sm);
         loop {
-            let permit = self.budget.reserve(source.cost()).await?;
+            let permit = self
+                .budget
+                .reserve_priority(source.cost(), is_urgent)
+                .await?;
             let task = Task {
                 source,
                 item: item.clone(),
                 size,
                 dest: dest.clone(),
                 frameless: Arc::clone(&self.frameless),
+                cancel: Arc::clone(&cancel.0),
+                orientation,
             };
             let (same_job, step) = blocking(move || {
                 let step = task.run();
@@ -184,12 +194,14 @@ impl ThumbCache {
         let size = ThumbSize::Original(edge.min(LARGEST_EDGE));
         let (root, rel_path) = (root_dir.to_path_buf(), item.rel_path.clone());
         let orientation = item.orientation;
+        let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let mut photo =
             blocking(move || Photo::open(safe_resolve_original(&root, &rel_path)?, size)).await?;
         loop {
-            let permit = self.budget.reserve(photo.cost).await?;
+            let permit = self.budget.reserve_priority(photo.cost, true).await?;
+            let cancel_flag = Arc::clone(&cancel.0);
             let decoded = blocking(move || {
-                let image = photo.upright(orientation);
+                let image = photo.upright(orientation, &cancel_flag);
                 drop(permit);
                 match image {
                     Ok(image) => Ok(Ok(image.into_rgb8())),
@@ -245,9 +257,38 @@ impl ThumbCache {
     }
 }
 
+/// Sets a flag when dropped, so a decode whose request went away kills the
+/// `ffmpeg` or `heif-dec` child process it is waiting on.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 struct Budget {
     free: Arc<Semaphore>,
     smallest: u32,
+    /// How many urgent requests (the viewer, the lightbox) are being served or
+    /// are still waiting for room. Grid thumbnails queue behind them.
+    urgent: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+/// Keeps `Budget::urgent` up to date and wakes the queued grid thumbnails once
+/// the last urgent request is done.
+struct UrgentGuard {
+    urgent: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for UrgentGuard {
+    fn drop(&mut self) {
+        if self.urgent.fetch_sub(1, Ordering::Release) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
 }
 
 impl Budget {
@@ -256,6 +297,8 @@ impl Budget {
         Self {
             free: Arc::new(Semaphore::new(BUDGET_MIB as usize)),
             smallest: BUDGET_MIB / jobs as u32,
+            urgent: Arc::default(),
+            notify: Arc::default(),
         }
     }
 
@@ -264,12 +307,66 @@ impl Budget {
         mib.clamp(self.smallest, BUDGET_MIB)
     }
 
+    /// Reserve room for one decode, letting urgent requests go first.
+    ///
+    /// An urgent request keeps its claim on the budget until it actually holds
+    /// a permit, so no grid thumbnail can slip in between.
+    async fn reserve_priority(
+        &self,
+        cost: u64,
+        is_urgent: bool,
+    ) -> Result<OwnedSemaphorePermit, String> {
+        if is_urgent {
+            self.urgent.fetch_add(1, Ordering::Acquire);
+            let _guard = UrgentGuard {
+                urgent: Arc::clone(&self.urgent),
+                notify: Arc::clone(&self.notify),
+            };
+            return self.acquire(cost).await;
+        }
+        loop {
+            // Registered before the check, so a wakeup cannot be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.urgent.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+        self.acquire(cost).await
+    }
+
+    #[cfg(test)]
     async fn reserve(&self, cost: u64) -> Result<OwnedSemaphorePermit, String> {
+        self.reserve_priority(cost, false).await
+    }
+
+    async fn acquire(&self, cost: u64) -> Result<OwnedSemaphorePermit, String> {
         Arc::clone(&self.free)
             .acquire_many_owned(self.share(cost))
             .await
             .map_err(|err| format!("thumbnail queue is closed: {err}"))
     }
+}
+
+/// Open `item` for `size`, preferring the cached and already upright `lg.jpg`
+/// when a grid thumbnail is asked for.
+///
+/// Returns the source and the EXIF orientation still to apply to it.
+fn open_source(
+    root_dir: &Path,
+    item: &MediaItem,
+    size: ThumbSize,
+    large_path: Option<PathBuf>,
+) -> Result<(Source, u16), String> {
+    if let Some(path) = large_path
+        && path.is_file()
+        && let Ok(photo) = Photo::open(path, ThumbSize::Sm)
+    {
+        return Ok((Source::Photo(photo), 1));
+    }
+    Ok((Source::open(root_dir, item, size)?, item.orientation))
 }
 
 enum Source {
@@ -300,6 +397,9 @@ struct Task {
     size: ThumbSize,
     dest: PathBuf,
     frameless: Arc<Mutex<HashSet<PathBuf>>>,
+    cancel: Arc<AtomicBool>,
+    /// EXIF orientation still to apply; `1` when the source is already upright.
+    orientation: u16,
 }
 
 enum Step {
@@ -310,7 +410,7 @@ enum Step {
 impl Task {
     fn run(self) -> Step {
         let bytes = match self.source {
-            Source::Photo(photo) => match photo.render(self.item.orientation) {
+            Source::Photo(photo) => match photo.render(self.orientation, &self.cancel) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     return match photo.unscaled().unwrap_or(Err(err)) {
@@ -338,7 +438,7 @@ impl Task {
         if lock_unpoisoned(&self.frameless).contains(&self.dest) {
             return None;
         }
-        let frame = video::frame(path, self.size);
+        let frame = video::frame(path, self.size, &self.cancel);
         if matches!(frame, Ok(None)) && File::open(path).is_ok() {
             lock_unpoisoned(&self.frameless).insert(self.dest.clone());
         }

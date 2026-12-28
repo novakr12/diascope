@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -13,6 +13,9 @@ use crate::db::{MediaItem, MediaKind, media_id};
 use crate::thumbs::{heif_dimensions, is_heif};
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most bytes of a `moov` box read into memory, so a corrupted file cannot
+/// make the scan allocate without bound.
+const MAX_MOOV_BYTES: u64 = 16 << 20;
 
 pub(super) fn build_item(root: &Path, file: &FoundFile) -> MediaItem {
     let rel_path = file.rel_path.as_str();
@@ -233,13 +236,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 fn apply_probe(item: &mut MediaItem, probe: &Json) {
-    let is_cover = |stream: &Json| stream["disposition"]["attached_pic"] == 1;
-    let video = probe["streams"].as_array().and_then(|streams| {
-        streams
-            .iter()
-            .find(|stream| stream["codec_type"] == "video" && !is_cover(stream))
-    });
-    if let Some(video) = video {
+    if let Some(video) = first_video_stream(probe) {
         let (mut width, mut height) = (json_u32(&video["width"]), json_u32(&video["height"]));
         width = (f64::from(width) * pixel_shape(video)).round() as u32;
         if is_sideways(video) {
@@ -259,6 +256,204 @@ pub fn video_length(path: &Path) -> Option<u64> {
     json_millis(&ffprobe(path)?["format"]["duration"])
 }
 
+/// Clockwise display rotation of a video, in degrees: `0`, `90`, `180`, `270`.
+///
+/// MP4/MOV files answer straight out of the `tkhd` matrix with a few seeks;
+/// anything else (MKV, WebM, a container we cannot make sense of) is handed
+/// to `ffprobe`.
+pub fn video_rotation(path: &Path) -> i32 {
+    if let Some(rotation) = mp4_tkhd_rotation(path) {
+        return rotation;
+    }
+    ffprobe(path)
+        .as_ref()
+        .and_then(probe_rotation)
+        .unwrap_or_default()
+}
+
+/// The first video stream that is not an embedded cover art image.
+fn first_video_stream(probe: &Json) -> Option<&Json> {
+    let is_cover = |stream: &Json| stream["disposition"]["attached_pic"] == 1;
+    probe["streams"]
+        .as_array()?
+        .iter()
+        .find(|stream| stream["codec_type"] == "video" && !is_cover(stream))
+}
+
+/// Clockwise rotation promised by an ffprobe result, if it promises one.
+fn probe_rotation(probe: &Json) -> Option<i32> {
+    let degrees = stream_rotation(first_video_stream(probe)?)?;
+    Some(normalize_rotation(degrees.round() as i32))
+}
+
+/// Clockwise rotation in degrees declared by an ffprobe video stream.
+fn stream_rotation(video: &Json) -> Option<f64> {
+    let matrix = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_f64()));
+    if let Some(degrees) = matrix {
+        // The display matrix rotation runs counter-clockwise, so -90 is a
+        // quarter turn clockwise.
+        return Some(-degrees);
+    }
+    // Older MP4s only carry the clockwise `rotate` tag.
+    json_f64(&video["tags"]["rotate"])
+}
+
+/// Snap arbitrary degrees to the nearest quarter turn, `0..=270` clockwise.
+fn normalize_rotation(degrees: i32) -> i32 {
+    let norm = degrees.rem_euclid(360);
+    ((norm + 45) / 90 * 90) % 360
+}
+
+/// Clockwise rotation from the `tkhd` matrix of the first video track.
+///
+/// The top-level boxes are walked with seeks, so the multi-gigabyte `mdat`
+/// box in front of `moov` costs microseconds. `None` means the file is not an
+/// ISO BMFF container we understand, or has no video track with a readable
+/// `tkhd`, and the caller should ask `ffprobe`.
+fn mp4_tkhd_rotation(path: &Path) -> Option<i32> {
+    let mut file = File::open(path).ok()?;
+    let file_end = file.metadata().ok()?.len();
+    let mut offset = 0u64;
+    loop {
+        let header = read_box_header(&mut file, offset, file_end)?;
+        if &header.kind == b"moov" {
+            return moov_rotation(&mut file, &header);
+        }
+        offset = header.end;
+    }
+}
+
+/// Offset and kind of one top-level ISO BMFF box.
+struct BoxHeader {
+    kind: [u8; 4],
+    /// Offset of the first payload byte.
+    body: u64,
+    /// Offset of the first byte after the box.
+    end: u64,
+}
+
+/// Read the box header at `offset`, honouring 64-bit `largesize` boxes.
+fn read_box_header(file: &mut File, offset: u64, file_end: u64) -> Option<BoxHeader> {
+    let remaining = file_end.checked_sub(offset)?;
+    if remaining < 8 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).ok()?;
+    let (size, header) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+        0 => (remaining, 8),
+        1 => {
+            if remaining < 16 {
+                return None;
+            }
+            let mut large = [0u8; 8];
+            file.read_exact(&mut large).ok()?;
+            (u64::from_be_bytes(large), 16)
+        }
+        size => (u64::from(size), 8),
+    };
+    if size < header {
+        return None;
+    }
+    let end = offset.checked_add(size)?;
+    (end <= file_end).then_some(BoxHeader {
+        kind: [head[4], head[5], head[6], head[7]],
+        body: offset + header,
+        end,
+    })
+}
+
+/// Rotation of the first video track inside a `moov` box.
+fn moov_rotation(file: &mut File, header: &BoxHeader) -> Option<i32> {
+    let length = header.end.checked_sub(header.body)?.min(MAX_MOOV_BYTES);
+    let mut payload = vec![0u8; usize::try_from(length).ok()?];
+    file.seek(SeekFrom::Start(header.body)).ok()?;
+    file.read_exact(&mut payload).ok()?;
+
+    Boxes::new(&payload).find_map(|(kind, body)| match &kind {
+        b"trak" => track_rotation(body),
+        _ => None,
+    })
+}
+
+/// Rotation of one `trak`, provided its `hdlr` says it carries video.
+fn track_rotation(body: &[u8]) -> Option<i32> {
+    let (mut rotation, mut is_video) = (None, false);
+    for (kind, payload) in Boxes::new(body) {
+        match &kind {
+            b"tkhd" => rotation = tkhd_rotation(payload),
+            b"mdia" => is_video = is_video_track(payload),
+            _ => {}
+        }
+    }
+    if is_video { rotation } else { None }
+}
+
+/// Whether an `mdia` box declares the `vide` handler.
+fn is_video_track(body: &[u8]) -> bool {
+    Boxes::new(body)
+        .find_map(|(kind, payload)| match &kind {
+            // 4 bytes of FullBox header, 4 bytes of `pre_defined`, then the
+            // handler type.
+            b"hdlr" => Some(payload.get(8..12) == Some(&b"vide"[..])),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Clockwise rotation encoded in a `tkhd` matrix.
+fn tkhd_rotation(body: &[u8]) -> Option<i32> {
+    // The 3x3 display matrix follows a version-dependent run of timestamps.
+    let matrix = if body.first() == Some(&1) { 52 } else { 40 };
+    let a: [u8; 4] = body.get(matrix..matrix + 4)?.try_into().ok()?;
+    let b: [u8; 4] = body.get(matrix + 4..matrix + 8)?.try_into().ok()?;
+    let degrees = f64::from(i32::from_be_bytes(b))
+        .atan2(f64::from(i32::from_be_bytes(a)))
+        .to_degrees()
+        .round() as i32;
+    Some(normalize_rotation(degrees))
+}
+
+/// The child boxes of an in-memory box payload, as `(kind, payload)`.
+///
+/// Iteration stops silently at the first truncated or impossible size.
+struct Boxes<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Boxes<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+}
+
+impl<'a> Iterator for Boxes<'a> {
+    type Item = ([u8; 4], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let data = self.data;
+        let head: [u8; 8] = data.get(..8)?.try_into().ok()?;
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (size, header) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            0 => (data.len(), 8usize),
+            1 => {
+                let large: [u8; 8] = data.get(8..16)?.try_into().ok()?;
+                (usize::try_from(u64::from_be_bytes(large)).ok()?, 16)
+            }
+            size => (usize::try_from(size).ok()?, 8),
+        };
+        if size < header || size > data.len() {
+            self.data = &[];
+            return None;
+        }
+        self.data = &data[size..];
+        Some((kind, &data[header..size]))
+    }
+}
+
 fn pixel_shape(video: &Json) -> f64 {
     let shape = video["sample_aspect_ratio"].as_str().unwrap_or_default();
     let parts = shape.split_once(':');
@@ -269,10 +464,8 @@ fn pixel_shape(video: &Json) -> f64 {
 }
 
 fn is_sideways(video: &Json) -> bool {
-    let rotation = video["side_data_list"]
-        .as_array()
-        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_f64()));
-    rotation.is_some_and(|degrees| degrees.abs() % 180.0 == 90.0)
+    stream_rotation(video)
+        .is_some_and(|degrees| matches!(normalize_rotation(degrees.round() as i32), 90 | 270))
 }
 
 fn ffprobe(path: &Path) -> Option<Json> {
@@ -300,13 +493,19 @@ fn json_u32(value: &Json) -> u32 {
         .map_or(0, |value| u32::try_from(value).unwrap_or(u32::MAX))
 }
 
-fn json_millis(value: &Json) -> Option<u64> {
-    let seconds = match value {
+/// A JSON number, or a string that spells one, as `f64`.
+fn json_f64(value: &Json) -> Option<f64> {
+    let parsed = match value {
         Json::Number(number) => number.as_f64()?,
         Json::String(text) => text.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    if !seconds.is_finite() || seconds < 0.0 {
+    parsed.is_finite().then_some(parsed)
+}
+
+fn json_millis(value: &Json) -> Option<u64> {
+    let seconds = json_f64(value)?;
+    if seconds < 0.0 {
         return None;
     }
     Some((seconds * 1000.0).round() as u64)

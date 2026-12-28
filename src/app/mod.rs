@@ -731,17 +731,23 @@ impl App {
     }
 
     fn load_thumbnails(&mut self) -> Task<Message> {
+        if self.viewer.is_some() {
+            return Task::none();
+        }
         let height = f64::from(self.grid.height);
-        let range = (self.scroll - height / 2.0, self.scroll + height * 2.0);
+        let range = (self.scroll - height * 0.5, self.scroll + height * 1.5);
         let requests = self
             .thumbnails
             .next(&self.timeline, range, self.scale, self.is_resizing);
         let number = self.library_number;
         Task::batch(requests.into_iter().map(|request| {
             let library = self.library.clone();
-            Task::perform(thumbnails::load(library, request), move |handle| {
+            let (task, handle) = Task::perform(thumbnails::load(library, request), move |handle| {
                 Message::ThumbnailLoaded(number, request, handle.ok())
             })
+            .abortable();
+            self.thumbnails.started(request.item.id, handle);
+            task
         }))
     }
 
@@ -823,6 +829,7 @@ impl App {
             return Task::none();
         };
         self.share.is_open = false;
+        self.thumbnails.cancel_loading();
         let mut viewer = Viewer::new(index, item, self.scale);
         let bar = Vector::new(0.0, view::PHOTO_BAR);
         viewer.resize(
@@ -915,7 +922,7 @@ impl App {
         self.flight = self
             .tile_place(viewer.item.id)
             .map(|_| Flight::closing(viewer.item.id, photo, handle, darkness));
-        select
+        Task::batch([select, self.load_thumbnails()])
     }
 
     fn sync_viewer(&mut self) -> Task<Message> {

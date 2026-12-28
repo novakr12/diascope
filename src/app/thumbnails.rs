@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 
 use diascope::db::TimelineItem;
 use diascope::server::ActiveLibrary;
@@ -6,8 +7,10 @@ use diascope::thumbs::{JPEG_MIME, ThumbSize};
 use fast_image_resize::images::{TypedImage, TypedImageRef};
 use fast_image_resize::pixels::U8x3;
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+use iced::task;
 use iced::widget::image::Handle;
 use image::RgbImage;
+use jpeg_decoder::PixelFormat;
 
 use super::timeline::{Tile, Timeline};
 
@@ -30,7 +33,7 @@ pub struct Request {
 pub struct Thumbnails {
     ready: HashMap<u64, Thumbnail>,
     failed: HashMap<u64, i64>,
-    loading: HashSet<u64>,
+    loading: HashMap<u64, task::Handle>,
     at_once: usize,
 }
 
@@ -40,8 +43,8 @@ impl Default for Thumbnails {
         Self {
             ready: HashMap::new(),
             failed: HashMap::new(),
-            loading: HashSet::new(),
-            at_once: cores.clamp(2, 8),
+            loading: HashMap::new(),
+            at_once: cores.clamp(2, 4),
         }
     }
 }
@@ -60,6 +63,14 @@ impl Thumbnails {
         self.failed.clear();
     }
 
+    pub fn started(&mut self, id: u64, load: task::Handle) {
+        self.loading.insert(id, load.abort_on_drop());
+    }
+
+    pub fn cancel_loading(&mut self) {
+        self.loading.clear();
+    }
+
     pub fn next(
         &mut self,
         timeline: &Timeline,
@@ -75,6 +86,7 @@ impl Thumbnails {
             .map(|item| item.id)
             .collect();
         self.ready.retain(|id, _| near.contains(id));
+        self.loading.retain(|id, _| near.contains(id));
 
         rows.sort_by(|a, b| (a.top - middle).abs().total_cmp(&(b.top - middle).abs()));
         let free = self.at_once.saturating_sub(self.loading.len());
@@ -88,13 +100,12 @@ impl Thumbnails {
             .filter(|request| self.is_missing(request, is_resizing))
             .take(free)
             .collect();
-        self.loading
-            .extend(requests.iter().map(|request| request.item.id));
         requests
     }
 
     fn is_missing(&self, Request { item, size }: &Request, is_resizing: bool) -> bool {
-        if self.loading.contains(&item.id) || self.failed.get(&item.id) == Some(&item.mtime_ns) {
+        if self.loading.contains_key(&item.id) || self.failed.get(&item.id) == Some(&item.mtime_ns)
+        {
             return false;
         }
         self.ready.get(&item.id).is_none_or(|thumbnail| {
@@ -124,13 +135,61 @@ pub async fn load(
     library: ActiveLibrary,
     Request { item, size }: Request,
 ) -> Result<Handle, String> {
-    let image = load_picture(&library, item, ThumbSize::Sm).await?;
+    let db = library.db.clone();
+    let media = super::blocking(move || db.get_by_id(&item.media_id()))
+        .await?
+        .ok_or("the file is gone")?;
+    let (bytes, mime) = library
+        .thumbs
+        .get_or_generate(&library.root_dir, &media, ThumbSize::Sm)
+        .await?;
+    if mime != JPEG_MIME {
+        return Err("no picture".to_owned());
+    }
     super::blocking(move || {
+        let image = decode_jpeg_for_tile(&bytes, size)?;
         let crop = ResizeOptions::new().fit_into_destination(None);
         let image = resized(&image, size, crop, FilterType::Bilinear)?;
         Ok(handle_of(&image))
     })
     .await
+}
+
+fn decode_jpeg_for_tile(bytes: &[u8], (width, height): Pixels) -> Result<RgbImage, String> {
+    if let Some(image) = decode_jpeg_scaled(bytes, width, height) {
+        return Ok(image);
+    }
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .map(image::DynamicImage::into_rgb8)
+        .map_err(|err| err.to_string())
+}
+
+fn decode_jpeg_scaled(bytes: &[u8], width: u32, height: u32) -> Option<RgbImage> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+        return None;
+    }
+    let target_w = u16::try_from(width).unwrap_or(u16::MAX);
+    let target_h = u16::try_from(height).unwrap_or(u16::MAX);
+    if info.width > target_w || info.height > target_h {
+        let _ = decoder.scale(target_w, target_h);
+    }
+    let raw = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    match info.pixel_format {
+        PixelFormat::RGB24 => RgbImage::from_raw(w, h, raw),
+        PixelFormat::L8 => {
+            let mut rgb = Vec::with_capacity(raw.len() * 3);
+            for gray in raw {
+                rgb.extend_from_slice(&[gray, gray, gray]);
+            }
+            RgbImage::from_raw(w, h, rgb)
+        }
+        _ => None,
+    }
 }
 
 pub async fn load_picture(

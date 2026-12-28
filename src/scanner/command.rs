@@ -1,7 +1,11 @@
 use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+/// A flag that is never raised, for callers that cannot cancel.
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// Run an external command, killing it if it exceeds `timeout`.
 ///
@@ -9,7 +13,20 @@ use std::time::{Duration, Instant};
 /// in a `try_wait()` loop without reading them, a child that fills the 64 KiB
 /// pipe buffer (`ffmpeg`/`ffprobe` on a long stream, say) would block forever
 /// and only be rescued by the timeout.
-pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result<Output> {
+pub fn run_command_with_timeout(cmd: Command, timeout: Duration) -> io::Result<Output> {
+    run_command_cancellable(cmd, timeout, &NEVER)
+}
+
+/// Run an external command, killing it if it exceeds `timeout` or as soon as
+/// `cancel` is raised.
+///
+/// A cancelled command fails with [`io::ErrorKind::Interrupted`], which lets a
+/// caller tell its own shutdown apart from a command that timed out.
+pub fn run_command_cancellable(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::CREATE_NO_WINDOW);
@@ -25,6 +42,11 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> io::Resu
         let waited = child.try_wait();
         if let Ok(Some(status)) = waited {
             break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         if waited.is_err() || Instant::now() >= deadline {
             let _ = child.kill();

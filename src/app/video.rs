@@ -323,8 +323,19 @@ impl Job {
         let session = playback.session;
         let failed = |message| Some(VideoEvent::Failed(session, message));
         let mut use_cuda = self.ffmpeg == "ffmpeg" && has_cuda_scale();
+        let rotation = if use_cuda {
+            diascope::scanner::video_rotation(&self.path)
+        } else {
+            0
+        };
         let mut current_shortcut: &[&str] = &[];
-        let program = self.spawn_pictures(playback, self.start_ms, current_shortcut, use_cuda);
+        let program = self.spawn_pictures(
+            playback,
+            self.start_ms,
+            current_shortcut,
+            use_cuda,
+            rotation,
+        );
         let Ok(pictures) = program else {
             return failed("Install ffmpeg to play videos here");
         };
@@ -344,7 +355,13 @@ impl Job {
                     playback.end(pictures.id);
                     use_cuda = false;
                     spawned = Instant::now();
-                    let next = self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda);
+                    let next = self.spawn_pictures(
+                        playback,
+                        first_ms,
+                        current_shortcut,
+                        use_cuda,
+                        rotation,
+                    );
                     pictures = next.ok().flatten()?;
                     continue;
                 }
@@ -370,7 +387,8 @@ impl Job {
                 let ahead = clock.elapsed() + startup;
                 first_ms = self.start_ms + ahead.as_millis() as u64;
                 (spawned, shown) = (Instant::now(), 0);
-                let next = self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda);
+                let next =
+                    self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda, rotation);
                 pictures = next.ok().flatten()?;
                 continue;
             }
@@ -404,22 +422,29 @@ impl Job {
         start_ms: u64,
         shortcut: &[&str],
         use_cuda: bool,
+        rotation: i32,
     ) -> io::Result<Option<Program>> {
         let mut command = if use_cuda {
-            self.cuda_pictures(start_ms, shortcut)
+            self.cuda_pictures(start_ms, shortcut, rotation)
         } else {
             self.pictures(start_ms, shortcut)
         };
         playback.spawn(&mut command)
     }
 
-    fn cuda_pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
+    fn cuda_pictures(&self, start_ms: u64, shortcut: &[&str], rotation: i32) -> Command {
         let (width, height) = self.size;
         let max_edge = width.max(height);
         let fill = fill_filter(width, height);
+        let turn = match rotation {
+            90 => "transpose=1,",
+            180 => "hflip,vflip,",
+            270 => "transpose=2,",
+            _ => "",
+        };
         let mut command = Command::new(&self.ffmpeg);
         command
-            .args(["-loglevel", "error"])
+            .args(["-loglevel", "error", "-noautorotate"])
             .args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
             .args(shortcut)
             .args(["-ss", &seconds(start_ms), "-i"])
@@ -428,7 +453,7 @@ impl Job {
             .arg(format!(
                 "scale_cuda=w={max_edge}:h={max_edge}:format=nv12:\
                  force_original_aspect_ratio=decrease,\
-                 hwdownload,format=nv12,fps={FRAMES_PER_SECOND},{fill}"
+                 hwdownload,format=nv12,{turn}fps={FRAMES_PER_SECOND},{fill}"
             ));
         if !self.plays {
             command.args(["-frames:v", "1"]);
@@ -628,6 +653,41 @@ mod tests {
         };
         let mut player = player(path, Some(1000));
         let seek = player.end_scrub((320, 90));
+        assert_eq!(run(&mut player, seek).await, 1);
+        let Some(Handle::Rgba { pixels, .. }) = &player.frame else {
+            panic!("no picture");
+        };
+        assert!(pixels.iter().all(|&color| color > 200), "black bars");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rotated_clip_plays_upright() {
+        let folder = folder("rotated");
+        let raw = folder.join("raw.mp4");
+        let rot = folder.join("rot.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=320x180:rate=30:duration=1"])
+            .args(["-vf", "drawbox=color=white:t=fill"])
+            .arg(&raw)
+            .status()
+            .is_ok_and(|status| status.success());
+        let turned = made
+            && Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-y", "-display_rotation", "-90", "-i"])
+                .arg(&raw)
+                .args(["-c", "copy"])
+                .arg(&rot)
+                .status()
+                .is_ok_and(|status| status.success());
+        if !turned {
+            eprintln!("skipped: ffmpeg cannot make a rotated clip");
+            return;
+        }
+        assert_eq!(diascope::scanner::video_rotation(&rot), 90);
+        let mut player = player(rot, Some(1000));
+        let seek = player.end_scrub((180, 320));
         assert_eq!(run(&mut player, seek).await, 1);
         let Some(Handle::Rgba { pixels, .. }) = &player.frame else {
             panic!("no picture");

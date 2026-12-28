@@ -2,12 +2,12 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use image::DynamicImage;
 
-use crate::scanner::run_command_with_timeout;
+use crate::scanner::run_command_cancellable;
 
 const PHOTO: &str = "photo.jpg";
 const FIRST_PHOTO: &str = "photo-1.jpg";
@@ -401,11 +401,18 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub(super) fn decode(path: &Path, timeout: Duration) -> Result<DynamicImage, String> {
+pub(super) fn decode(
+    path: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<DynamicImage, String> {
     let cannot = |reason: &str| format!("cannot decode {}: {reason}", path.display());
     let expected = dimensions(path);
     let mut is_installed = false;
     for program in ["heif-dec", "heif-convert", "ffmpeg"] {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cannot("cancelled"));
+        }
         let folder = Folder::new().map_err(|err| cannot(&err.to_string()))?;
         let mut command = Command::new(program);
         if program == "ffmpeg" {
@@ -413,11 +420,17 @@ pub(super) fn decode(path: &Path, timeout: Duration) -> Result<DynamicImage, Str
                 .args(["-loglevel", "error", "-threads", "2", "-i"])
                 .arg(path)
                 .args(["-frames:v", "1", "-q:v", "2"]);
+        } else if program == "heif-dec" {
+            // `--quiet` keeps the progress bar off stdout, and a fixed tile
+            // count stops concurrent decodes from starting a thread per core.
+            command
+                .args(["--quiet", "--tile-threads", "2", "-q", "90"])
+                .arg(path);
         } else {
             command.args(["-q", "95"]).arg(path);
         }
         command.arg(folder.0.join(PHOTO));
-        match run_command_with_timeout(command, timeout) {
+        match run_command_cancellable(command, timeout, cancel) {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             _ => is_installed = true,
         }
@@ -520,9 +533,9 @@ mod tests {
     fn a_missing_or_broken_photo_is_an_error() {
         let folder = Folder::new().unwrap();
         let path = folder.0.join("broken.heic");
-        assert!(decode(&path, Duration::from_secs(20)).is_err());
+        assert!(decode(&path, Duration::from_secs(20), &AtomicBool::new(false)).is_err());
         std::fs::write(&path, b"no photo").unwrap();
-        assert!(decode(&path, Duration::from_secs(20)).is_err());
+        assert!(decode(&path, Duration::from_secs(20), &AtomicBool::new(false)).is_err());
     }
 
     #[test]

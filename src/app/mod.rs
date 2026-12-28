@@ -1,3 +1,4 @@
+mod actions;
 mod appearance;
 mod dialogs;
 mod flight;
@@ -6,6 +7,7 @@ mod format;
 mod glide;
 mod grid;
 mod icons;
+mod keys;
 mod motion;
 mod pinch;
 #[cfg(test)]
@@ -30,9 +32,8 @@ use diascope::db::{FolderEntry, LibraryStats, MediaItem, MediaKind, MediaQuery, 
 use diascope::scanner::{ScanEvent, Scanner};
 use diascope::server::{ActiveLibrary, AppState};
 use diascope::share::{ShareSession, detect_share_urls};
-use diascope::thumbs::{ThumbSize, safe_resolve_original, set_hw_accel_enabled};
+use diascope::thumbs::{ThumbSize, set_hw_accel_enabled};
 use iced::futures::{SinkExt, Stream};
-use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::image::Handle;
 use iced::widget::operation;
@@ -48,7 +49,7 @@ use theme::Palette;
 use thumbnails::{Request, Thumbnails};
 use timeline::Timeline;
 use video::{VideoEvent, VideoPlayer};
-use viewer::{Picture, PreviewCache, Viewer, ZOOM_STEP};
+use viewer::{Picture, PreviewCache, Viewer};
 
 #[cfg(target_os = "linux")]
 const APP_ID: &str = "io.github.novakr12.Diascope";
@@ -657,360 +658,46 @@ impl App {
                 ])
             }
 
-            Message::Open(index) => self.open(index),
-            Message::CloseViewer => self.close_viewer(),
-            Message::Step(distance) => {
-                let next = self
-                    .viewer
-                    .as_ref()
-                    .and_then(|viewer| viewer.index.checked_add_signed(distance));
-                match next.and_then(|index| Some((index, *self.timeline.items.get(index)?))) {
-                    Some((index, item)) => {
-                        if let Some(viewer) = &mut self.viewer {
-                            viewer.slide_to(index, item);
-                        }
-                        self.reset_video(Some(item));
-                        Task::batch([self.describe(item), self.load_pictures()])
-                    }
-                    None => Task::none(),
-                }
-            }
-            Message::StageResized(size) => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.resize(size, self.scale);
-                }
-                let video = self.with_video(|video, v_size| video.resize_paused(v_size));
-                Task::batch([self.load_pictures(), video])
-            }
-            Message::Frame(now) => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.tick(now);
-                }
-                if let Some(flight) = &mut self.flight {
-                    flight.tick(now);
-                }
-                let has_tile = self.flying_tile().is_some();
-                self.flight.take_if(|flight| flight.is_over() || !has_tile);
-                Task::none()
-            }
-            Message::StepZoom(factor) => {
-                self.zoom(|viewer| viewer.zoom_smoothly(factor, Vector::ZERO))
-            }
+            Message::Open(index) => self.on_open(index),
+            Message::CloseViewer => self.on_close_viewer(),
+            Message::Step(distance) => self.on_step(distance),
+            Message::StageResized(size) => self.on_stage_resized(size),
+            Message::Frame(now) => self.on_frame(now),
+            Message::StepZoom(factor) => self.on_step_zoom(factor),
             Message::Pinch(..) if self.flight.is_some() => Task::none(),
-            Message::Pinch(factor, at) => {
-                let scale = 1.0 / self.scale;
-                let at = Vector::new(at.x * scale, at.y * scale - view::PHOTO_BAR);
-                self.zoom(|viewer| {
-                    let stage = viewer.stage();
-                    let middle = Vector::new(stage.width / 2.0, stage.height / 2.0);
-                    viewer.zoom_to(viewer.zoom.scale * factor, at - middle);
-                })
-            }
-            Message::ZoomBy(factor, at) => self.zoom(|viewer| {
-                viewer.zoom_to(viewer.zoom.scale * factor, at);
-            }),
-            Message::ToggleZoom(at) => self.zoom(|viewer| viewer.toggle_zoom(at)),
-            Message::PanBy(distance) => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.pan_by(distance);
-                }
-                Task::none()
-            }
-            Message::PanEnd => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.end_pan();
-                }
-                Task::none()
-            }
-            Message::ToggleDetails => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.has_details = !viewer.has_details;
-                }
-                Task::none()
-            }
-            Message::Described(id, media) => {
-                if let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.item.id == id) {
-                    viewer.media = media.map(|media| *media);
-                }
-                let media = self
-                    .viewer
-                    .as_ref()
-                    .and_then(|viewer| viewer.media.as_ref())
-                    .filter(|media| media.kind == MediaKind::Video);
-                let video_size = self.viewer.as_ref().map_or((0, 0), Viewer::video_size);
-                if let Some(media) = media
-                    && let Some(video) = self.video.as_mut().filter(|video| video.media_id == id)
-                {
-                    match safe_resolve_original(&self.library.root_dir, &media.rel_path) {
-                        Ok(path) => {
-                            video.set_source(path);
-                            let play = if self.autoplay_videos && !video.is_on() {
-                                video.toggle_play(video_size)
-                            } else {
-                                video.take_pending_play()
-                            };
-                            return Task::batch([
-                                video.find_length().map(Message::VideoLength),
-                                play.map(Message::VideoEvent),
-                            ]);
-                        }
-                        Err(err) => video.error = Some(err),
-                    }
-                }
-                Task::none()
-            }
+            Message::Pinch(factor, at) => self.on_pinch(factor, at),
+            Message::ZoomBy(factor, at) => self.on_zoom_by(factor, at),
+            Message::ToggleZoom(at) => self.on_toggle_zoom(at),
+            Message::PanBy(distance) => self.on_pan_by(distance),
+            Message::PanEnd => self.on_pan_end(),
+            Message::ToggleDetails => self.on_toggle_details(),
+            Message::Described(id, media) => self.on_described(id, media),
             Message::PictureLoaded(item, size, picture) => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.loaded(item, size, picture);
-                }
-                self.load_pictures()
+                self.on_picture_loaded(item, size, picture)
             }
-            Message::VideoToggle => self.with_video(VideoPlayer::toggle_play),
-            Message::VideoLength((id, length)) => {
-                let video = self.video.as_mut();
-                if let Some(video) = video.filter(|video| video.media_id == id) {
-                    video.duration_ms = length;
-                }
-                Task::none()
-            }
-            Message::VideoScrub(position) => self.with_video(|video, _| {
-                video.scrub_to(position);
-                Task::none()
-            }),
-            Message::VideoSeek => self.with_video(VideoPlayer::end_scrub),
-            Message::VideoMute => self.with_video(VideoPlayer::toggle_mute),
-            Message::VideoEvent(event) => {
-                let notify = matches!(event, VideoEvent::SoundUnavailable(_));
-                let shown = self.with_video(|video, size| {
-                    video.handle_event(event);
-                    video.fit_to(size)
-                });
-                if notify {
-                    Task::batch([self.notify("Install ffplay for video sound"), shown])
-                } else {
-                    shown
-                }
-            }
-            Message::OpenWithSystem => {
-                if let Some(video) = &mut self.video {
-                    video.stop();
-                }
-                self.with_original(dialogs::open)
-            }
-            Message::ShowInFolder => self.with_original(dialogs::show_in_folder),
-            Message::Opened(Ok(())) => Task::none(),
-            Message::Opened(Err(err)) => self.notify(err),
-            Message::CopyCurrentImage => {
-                let Some(media) = self
-                    .viewer
-                    .as_ref()
-                    .and_then(|viewer| viewer.media.as_ref())
-                else {
-                    return Task::none();
-                };
-                if media.kind == MediaKind::Video {
-                    return self.notify("Cannot copy a video to the clipboard");
-                }
-                let (root, rel_path) = (self.library.root_dir.clone(), media.rel_path.clone());
-                let work = blocking(move || {
-                    dialogs::copy_image_to_clipboard(safe_resolve_original(&root, &rel_path)?)
-                });
-                Task::perform(work, Message::ImageCopied)
-            }
-            Message::ImageCopied(Ok(())) => self.notify("Image copied to clipboard"),
-            Message::ImageCopied(Err(err)) => self.notify(err),
-            Message::ToggleStarFilter => {
-                self.query.starred_only = !self.query.starred_only;
-                self.multi_selected.clear();
-                self.reload()
-            }
-            Message::ToggleStar(id) => {
-                let db = self.library.db.clone();
-                let media_id = format!("{id:016x}");
-                Task::perform(
-                    blocking(move || db.toggle_star(&media_id)),
-                    move |res| Message::StarToggled(id, res),
-                )
-            }
-            Message::StarToggled(id, Ok(is_starred)) => {
-                if is_starred {
-                    self.starred.insert(id);
-                } else {
-                    self.starred.remove(&id);
-                }
-                let msg = if is_starred {
-                    "Added to Favorites"
-                } else {
-                    "Removed from Favorites"
-                };
-                let reload = if self.query.starred_only && !is_starred {
-                    self.reload()
-                } else {
-                    Task::none()
-                };
-                Task::batch([self.notify(msg), reload])
-            }
-            Message::StarToggled(_, Err(err)) => self.notify(err),
-            Message::StarredLoaded(ids) => {
-                self.starred = ids;
-                Task::none()
-            }
-            Message::ToggleSlideshow => {
-                if self.viewer.is_some() {
-                    self.slideshow = !self.slideshow;
-                    let msg = if self.slideshow {
-                        "Slideshow started (S to pause)"
-                    } else {
-                        "Slideshow paused"
-                    };
-                    self.notify(msg)
-                } else {
-                    Task::none()
-                }
-            }
-            Message::SlideshowTick => {
-                if !self.slideshow {
-                    return Task::none();
-                }
-                let Some(viewer) = &self.viewer else {
-                    self.slideshow = false;
-                    return Task::none();
-                };
-                if viewer.index + 1 < self.timeline.items.len() {
-                    self.update(Message::Step(1))
-                } else {
-                    self.slideshow = false;
-                    self.notify("Slideshow finished")
-                }
-            }
-            Message::SelectTile(index, _ctrl, shift) => {
-                if shift {
-                    if let Some(anchor) = self.multi_anchor {
-                        let (lo, hi) = if anchor <= index {
-                            (anchor, index)
-                        } else {
-                            (index, anchor)
-                        };
-                        for i in lo..=hi {
-                            if i < self.timeline.items.len() {
-                                self.multi_selected.insert(i);
-                            }
-                        }
-                    } else {
-                        self.multi_selected.insert(index);
-                        self.multi_anchor = Some(index);
-                    }
-                } else if !self.multi_selected.remove(&index) {
-                    self.multi_selected.insert(index);
-                    self.multi_anchor = Some(index);
-                }
-                Task::none()
-            }
-            Message::ClearMultiSelect => {
-                self.multi_selected.clear();
-                self.multi_anchor = None;
-                Task::none()
-            }
-            Message::StarSelected => {
-                let ids: Vec<u64> = self
-                    .multi_selected
-                    .iter()
-                    .filter_map(|&idx| self.timeline.items.get(idx).map(|i| i.id))
-                    .collect();
-                if ids.is_empty() {
-                    return Task::none();
-                }
-                let all_starred = ids.iter().all(|id| self.starred.contains(id));
-                let target = !all_starred;
-                for &id in &ids {
-                    if target {
-                        self.starred.insert(id);
-                    } else {
-                        self.starred.remove(&id);
-                    }
-                }
-                let db = self.library.db.clone();
-                let hex_ids: Vec<String> = ids.iter().map(|id| format!("{id:016x}")).collect();
-                let count = ids.len();
-                self.multi_selected.clear();
-                self.multi_anchor = None;
-                let save = Task::future(blocking(move || db.set_starred(&hex_ids, target))).discard();
-                let msg = if target {
-                    format!("Starred {count} items")
-                } else {
-                    format!("Unstarred {count} items")
-                };
-                let reload = if self.query.starred_only && !target {
-                    self.reload()
-                } else {
-                    Task::none()
-                };
-                Task::batch([save, self.notify(msg), reload])
-            }
-            Message::CopySelectedPaths => {
-                let ids: Vec<String> = self
-                    .multi_selected
-                    .iter()
-                    .filter_map(|&idx| self.timeline.items.get(idx).map(TimelineItem::media_id))
-                    .collect();
-                if ids.is_empty() {
-                    return Task::none();
-                }
-                let db = self.library.db.clone();
-                let root = self.library.root_dir.clone();
-                self.multi_selected.clear();
-                self.multi_anchor = None;
-                Task::perform(
-                    blocking(move || {
-                        let mut paths = Vec::new();
-                        for id in ids {
-                            if let Some(item) = db.get_by_id(&id)?
-                                && let Ok(path) = safe_resolve_original(&root, &item.rel_path)
-                            {
-                                paths.push(path.to_string_lossy().into_owned());
-                            }
-                        }
-                        Ok(paths.join("\n"))
-                    }),
-                    |res| match res {
-                        Ok(joined) if !joined.is_empty() => {
-                            Message::Copy(joined, "Copied paths to clipboard")
-                        }
-                        _ => Message::Opened(Err("Could not resolve selected paths".to_owned())),
-                    },
-                )
-            }
-            Message::SendToDropline(ids) => {
-                if ids.is_empty() {
-                    return Task::none();
-                }
-                let db = self.library.db.clone();
-                let root = self.library.root_dir.clone();
-                let hex_ids: Vec<String> = ids.into_iter().map(|id| format!("{id:016x}")).collect();
-                Task::perform(
-                    blocking(move || {
-                        let mut paths = Vec::new();
-                        for id in hex_ids {
-                            if let Some(item) = db.get_by_id(&id)? {
-                                paths.push(safe_resolve_original(&root, &item.rel_path)?);
-                            }
-                        }
-                        let count = paths.len();
-                        dialogs::send_via_dropline(paths)?;
-                        Ok(count)
-                    }),
-                    Message::DroplineSent,
-                )
-            }
-            Message::DroplineSent(Ok(count)) => {
-                let label = if count == 1 {
-                    "Sent 1 item to Dropline".to_owned()
-                } else {
-                    format!("Sent {count} items to Dropline")
-                };
-                self.notify(label)
-            }
-            Message::DroplineSent(Err(err)) => self.notify(err),
+            Message::VideoToggle => self.on_video_toggle(),
+            Message::VideoLength((id, length)) => self.on_video_length(id, length),
+            Message::VideoScrub(position) => self.on_video_scrub(position),
+            Message::VideoSeek => self.on_video_seek(),
+            Message::VideoMute => self.on_video_mute(),
+            Message::VideoEvent(event) => self.on_video_event(event),
+            Message::OpenWithSystem => self.on_open_with_system(),
+            Message::ShowInFolder => self.on_show_in_folder(),
+            Message::Opened(result) => self.on_opened(result),
+            Message::CopyCurrentImage => self.on_copy_current_image(),
+            Message::ImageCopied(result) => self.on_image_copied(result),
+            Message::ToggleStarFilter => self.on_toggle_star_filter(),
+            Message::ToggleStar(id) => self.on_toggle_star(id),
+            Message::StarToggled(id, result) => self.on_star_toggled(id, result),
+            Message::StarredLoaded(ids) => self.on_starred_loaded(ids),
+            Message::ToggleSlideshow => self.on_toggle_slideshow(),
+            Message::SlideshowTick => self.on_slideshow_tick(),
+            Message::SelectTile(index, _ctrl, shift) => self.on_select_tile(index, shift),
+            Message::ClearMultiSelect => self.on_clear_multi_select(),
+            Message::StarSelected => self.on_star_selected(),
+            Message::CopySelectedPaths => self.on_copy_selected_paths(),
+            Message::SendToDropline(ids) => self.on_send_to_dropline(ids),
+            Message::DroplineSent(result) => self.on_dropline_sent(result),
 
             Message::Key(key, modifiers) => self.key_pressed(&key, modifiers),
             Message::WindowOpened(id, size) => {
@@ -1257,58 +944,6 @@ impl App {
         }
     }
 
-    fn open(&mut self, index: usize) -> Task<Message> {
-        let Some(&item) = self.timeline.items.get(index) else {
-            return Task::none();
-        };
-        self.share.is_open = false;
-        self.settings_open = false;
-        self.thumbnails.cancel_loading();
-        let mut viewer = Viewer::with_previews(
-            index,
-            item,
-            self.scale,
-            std::mem::take(&mut self.preview_cache),
-        );
-        let bar = Vector::new(0.0, view::PHOTO_BAR);
-        viewer.resize(
-            Size::new(self.size.width, self.size.height - bar.y),
-            self.scale,
-        );
-        let photo = viewer.place_on_page() + bar;
-        let thumbnail = self
-            .thumbnails
-            .get(item.id)
-            .map(|thumbnail| thumbnail.handle.clone());
-        self.flight = self
-            .tile_place(item.id)
-            .map(|_| Flight::opening(item.id, photo, thumbnail));
-        self.viewer = Some(viewer);
-        self.reset_video(Some(item));
-        Task::batch([self.describe(item), self.load_pictures()])
-    }
-
-    fn reset_video(&mut self, item: Option<TimelineItem>) {
-        self.video = item
-            .filter(|item| item.is_video)
-            .map(|item| VideoPlayer::new(item.id, item.duration_ms.map(u64::from)));
-        if let Some(video) = &mut self.video {
-            video.is_muted = self.start_videos_muted;
-        }
-    }
-
-    fn with_video(
-        &mut self,
-        change: impl FnOnce(&mut VideoPlayer, (u32, u32)) -> Task<VideoEvent>,
-    ) -> Task<Message> {
-        match (&mut self.video, &self.viewer) {
-            (Some(video), Some(viewer)) => {
-                change(video, viewer.video_size()).map(Message::VideoEvent)
-            }
-            _ => Task::none(),
-        }
-    }
-
     fn tile_place(&self, id: u64) -> Option<Rectangle> {
         let index = self.timeline.position(id)?;
         let mut tiles = self.timeline.tiles(self.timeline.row_of(index)?);
@@ -1327,113 +962,6 @@ impl App {
         self.tile_place(self.flight.as_ref()?.id)
     }
 
-    fn show(&mut self, index: usize, item: TimelineItem) -> Task<Message> {
-        if let Some(viewer) = &mut self.viewer {
-            viewer.show(index, item);
-        }
-        self.reset_video(Some(item));
-        Task::batch([self.describe(item), self.load_pictures()])
-    }
-
-    fn describe(&self, item: TimelineItem) -> Task<Message> {
-        let db = self.library.db.clone();
-        Task::perform(
-            blocking(move || db.get_by_id(&item.media_id())),
-            move |media| Message::Described(item.id, media.ok().flatten().map(Box::new)),
-        )
-    }
-
-    fn close_viewer(&mut self) -> Task<Message> {
-        self.slideshow = false;
-        let Some(viewer) = self.viewer.take() else {
-            return Task::none();
-        };
-        let video_frame = self.video.as_ref().and_then(|video| video.frame.clone());
-        self.reset_video(None);
-        let (photo, darkness) = match (&self.flight, self.flying_tile()) {
-            (Some(flight), Some(tile)) => (flight.place(tile), flight.darkness()),
-            _ => {
-                let bar = Vector::new(0.0, view::PHOTO_BAR);
-                (viewer.place_on_page() + bar, 1.0)
-            }
-        };
-        let handle = video_frame
-            .or_else(|| viewer.preview().map(flight::handle_of))
-            .or_else(|| self.flight.take()?.handle)
-            .or_else(|| Some(self.thumbnails.get(viewer.item.id)?.handle.clone()));
-        let select = self.select(viewer.index);
-        self.flight = self
-            .tile_place(viewer.item.id)
-            .map(|_| Flight::closing(viewer.item.id, photo, handle, darkness));
-        self.preview_cache = viewer.into_previews();
-        Task::batch([select, self.load_thumbnails()])
-    }
-
-    fn sync_viewer(&mut self) -> Task<Message> {
-        let Some(viewer) = &mut self.viewer else {
-            return Task::none();
-        };
-        let Some(index) = self.timeline.position(viewer.item.id) else {
-            if let Some(viewer) = self.viewer.take() {
-                self.preview_cache = viewer.into_previews();
-            }
-            self.reset_video(None);
-            self.flight = None;
-            return self.load_thumbnails();
-        };
-        let item = self.timeline.items[index];
-        if item == viewer.item {
-            viewer.index = index;
-            return self.load_pictures();
-        }
-        self.show(index, item)
-    }
-
-    fn load_pictures(&mut self) -> Task<Message> {
-        let Some(viewer) = &mut self.viewer else {
-            return Task::none();
-        };
-        let item_at = |index: Option<usize>| self.timeline.items.get(index?).copied();
-        let neighbours = [
-            item_at(viewer.index.checked_add(1)),
-            item_at(viewer.index.checked_sub(1)),
-            item_at(viewer.index.checked_add(2)),
-            item_at(viewer.index.checked_sub(2)),
-        ];
-        let wanted = viewer.wanted(neighbours);
-        Task::batch(wanted.into_iter().map(|(item, size)| {
-            let library = self.library.clone();
-            let work = async move { thumbnails::load_picture(&library, item, size).await };
-            let (task, handle) = Task::perform(work, move |image| {
-                let picture = image.map(|image| Picture(Arc::new(image)));
-                Message::PictureLoaded(item, size, picture)
-            })
-            .abortable();
-            viewer.started(item, size, handle);
-            task
-        }))
-    }
-
-    fn zoom(&mut self, change: impl FnOnce(&mut Viewer)) -> Task<Message> {
-        if let Some(viewer) = &mut self.viewer {
-            change(viewer);
-        }
-        self.load_pictures()
-    }
-
-    fn with_original(&self, action: fn(PathBuf) -> Result<(), String>) -> Task<Message> {
-        let Some(media) = self
-            .viewer
-            .as_ref()
-            .and_then(|viewer| viewer.media.as_ref())
-        else {
-            return Task::none();
-        };
-        let (root, rel_path) = (self.library.root_dir.clone(), media.rel_path.clone());
-        let work = blocking(move || action(safe_resolve_original(&root, &rel_path)?));
-        Task::perform(work, Message::Opened)
-    }
-
     fn select(&mut self, index: usize) -> Task<Message> {
         self.selected = Some(index);
         let Some(row) = self.timeline.row_of(index) else {
@@ -1442,117 +970,6 @@ impl App {
         let highest = row.top - f64::from(timeline::DAY_HEAD);
         let lowest = row.top + f64::from(row.height) - f64::from(self.grid.height) + 8.0;
         self.scroll_to(self.scroll.max(lowest).min(highest))
-    }
-
-    fn key_pressed(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
-        if *key == Key::Named(Named::F11)
-            && let Some(id) = self.window
-        {
-            self.is_fullscreen = !self.is_fullscreen;
-            let mode = if self.is_fullscreen {
-                window::Mode::Fullscreen
-            } else {
-                window::Mode::Windowed
-            };
-            return window::set_mode(id, mode);
-        }
-        if modifiers.command() {
-            if self.viewer.is_some() && matches!(key.as_ref(), Key::Character("c" | "C")) {
-                return self.update(Message::CopyCurrentImage);
-            }
-            return Task::none();
-        }
-        if modifiers.alt() {
-            return Task::none();
-        }
-        if self.viewer.is_some() {
-            self.viewer_key(key)
-        } else {
-            self.grid_key(key)
-        }
-    }
-
-    fn viewer_key(&mut self, key: &Key) -> Task<Message> {
-        let message = match key.as_ref() {
-            Key::Named(Named::Escape) => Message::CloseViewer,
-            Key::Named(Named::ArrowLeft) => {
-                self.slideshow = false;
-                Message::Step(-1)
-            }
-            Key::Named(Named::ArrowRight) => {
-                self.slideshow = false;
-                Message::Step(1)
-            }
-            Key::Named(Named::Enter) if self.video.is_some() => Message::OpenWithSystem,
-            Key::Named(Named::Space) if self.video.is_some() => Message::VideoToggle,
-            Key::Character("m" | "M") if self.video.is_some() => Message::VideoMute,
-            Key::Character("i" | "I") => Message::ToggleDetails,
-            Key::Character("o" | "O") => Message::ShowInFolder,
-            Key::Character("f" | "F") => {
-                if let Some(viewer) = &self.viewer {
-                    Message::ToggleStar(viewer.item.id)
-                } else {
-                    return Task::none();
-                }
-            }
-            Key::Character("s" | "S") => Message::ToggleSlideshow,
-            Key::Character("z" | "Z") => Message::ToggleZoom(Vector::ZERO),
-            Key::Character("+" | "=") => Message::StepZoom(ZOOM_STEP),
-            Key::Character("-" | "_") => Message::StepZoom(1.0 / ZOOM_STEP),
-            Key::Character("0") => Message::StepZoom(0.0),
-            _ => return Task::none(),
-        };
-        if !matches!(message, Message::CloseViewer) {
-            self.flight = None;
-        }
-        self.update(message)
-    }
-
-    fn grid_key(&mut self, key: &Key) -> Task<Message> {
-        let page = f64::from(self.grid.height * 0.9);
-        let to: fn(&Timeline, usize) -> Option<usize> = match key.as_ref() {
-            Key::Named(Named::Escape) => {
-                self.share.is_open = false;
-                if self.settings_open {
-                    self.settings_open = false;
-                    return Task::none();
-                }
-                if !self.multi_selected.is_empty() {
-                    self.multi_selected.clear();
-                    self.multi_anchor = None;
-                    return Task::none();
-                }
-                self.selected = None;
-                return Task::none();
-            }
-            Key::Character("/") => return operation::focus(SEARCH_INPUT),
-            Key::Named(Named::PageUp) => return self.scroll_to(self.scroll - page),
-            Key::Named(Named::PageDown) => return self.scroll_to(self.scroll + page),
-            Key::Named(Named::Home) => return self.scroll_to(0.0),
-            Key::Named(Named::End) => return self.scroll_to(f64::MAX),
-            Key::Named(Named::Enter | Named::Space) => {
-                return self
-                    .selected
-                    .map_or_else(Task::none, |index| self.open(index));
-            }
-            Key::Named(Named::ArrowLeft) => |_, index| index.checked_sub(1),
-            Key::Named(Named::ArrowRight) => |_, index| Some(index + 1),
-            Key::Named(Named::ArrowUp) => |timeline, index| timeline.beside(index, -1),
-            Key::Named(Named::ArrowDown) => |timeline, index| timeline.beside(index, 1),
-            _ => return Task::none(),
-        };
-        let next = match self.selected {
-            Some(index) => to(&self.timeline, index),
-            None => {
-                let top = self.scroll + f64::from(timeline::DAY_HEAD);
-                let row = self.timeline.rows_between(top, f64::MAX).first();
-                row.map(|row| row.items.start)
-            }
-        };
-        match next.filter(|index| *index < self.timeline.items.len()) {
-            Some(index) => self.select(index),
-            None => Task::none(),
-        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1580,21 +997,12 @@ impl App {
                     modifiers,
                     repeat,
                     ..
-                }) if status == event::Status::Ignored && (!repeat || repeats(&key)) => {
+                }) if status == event::Status::Ignored && (!repeat || keys::repeats(&key)) => {
                     Some(Message::Key(key, modifiers))
                 }
                 _ => None,
             }),
         ])
-    }
-}
-
-fn repeats(key: &Key) -> bool {
-    use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, PageDown, PageUp};
-    match key {
-        Key::Named(ArrowUp | ArrowDown | ArrowLeft | ArrowRight | PageUp | PageDown) => true,
-        Key::Character(key) => matches!(key.as_str(), "+" | "=" | "-" | "_"),
-        _ => false,
     }
 }
 

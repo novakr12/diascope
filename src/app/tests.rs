@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use diascope::db::Db;
 use diascope::thumbs::ThumbCache;
 use iced::futures::StreamExt;
+use iced::keyboard::key::Named;
 
+use super::keys::repeats;
 use super::*;
 
 pub struct TestApp {

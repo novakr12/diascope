@@ -38,6 +38,14 @@ struct HwSupport {
 static CUDA_FAILED: AtomicBool = AtomicBool::new(false);
 static VAAPI_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the user allows the GPU paths at all.
+static HW_ACCEL_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Switch the GPU decode paths on or off for the rest of the process.
+pub fn set_hw_accel_enabled(enabled: bool) {
+    HW_ACCEL_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 /// Probe `ffmpeg -hwaccels` and `ffmpeg -filters` once.
 ///
 /// An 8K clip is worth the GPU, but only when the build carries the matching
@@ -86,6 +94,9 @@ fn hw_support() -> HwSupport {
 
 /// The hardware-acceleration path to use for the next video thumbnail.
 pub fn video_hw_accel() -> VideoHwAccel {
+    if !HW_ACCEL_ENABLED.load(Ordering::Relaxed) {
+        return VideoHwAccel::None;
+    }
     let support = hw_support();
     if support.cuda && !CUDA_FAILED.load(Ordering::Relaxed) {
         return VideoHwAccel::Cuda;

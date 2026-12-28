@@ -60,6 +60,8 @@ pub struct Timeline {
     pub rows: Vec<Row>,
     pub width: f32,
     pub height: f64,
+    /// Factor applied to the tile sizing; `<= 0.0` means `1.0`.
+    pub scale: f32,
 }
 
 pub fn aspect_of(item: &TimelineItem) -> f32 {
@@ -75,9 +77,19 @@ fn day_of(item: &TimelineItem) -> Option<i64> {
 
 impl Timeline {
     pub fn new(items: Vec<TimelineItem>, width: f32, row_start: Option<usize>) -> Self {
+        Self::with_scale(items, width, row_start, 1.0)
+    }
+
+    pub fn with_scale(
+        items: Vec<TimelineItem>,
+        width: f32,
+        row_start: Option<usize>,
+        scale: f32,
+    ) -> Self {
         let mut timeline = Self {
             items,
             width,
+            scale,
             ..Self::default()
         };
         let mut start = 0;
@@ -113,7 +125,8 @@ impl Timeline {
     }
 
     fn add_rows(&mut self, items: Range<usize>, row_start: Option<usize>) {
-        let target = (self.width / 5.6).clamp(118.0, 232.0);
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let target = (self.width / 5.6 * scale).clamp(118.0 * scale, 232.0 * scale);
         let highest = (target * 1.55).max(96.0);
         let width = self.width;
         let height_of =
@@ -208,6 +221,21 @@ impl Timeline {
     }
 
     pub fn replaced(&self, items: Vec<TimelineItem>, width: f32, scroll: f64) -> (Self, f64) {
+        self.rescaled_with(items, width, scroll, self.scale)
+    }
+
+    /// Rebuild the timeline at another tile size, keeping what is on screen.
+    pub fn rescaled(&self, width: f32, scroll: f64, scale: f32) -> (Self, f64) {
+        self.rescaled_with(self.items.clone(), width, scroll, scale)
+    }
+
+    fn rescaled_with(
+        &self,
+        items: Vec<TimelineItem>,
+        width: f32,
+        scroll: f64,
+        scale: f32,
+    ) -> (Self, f64) {
         let covered = f64::from(DAY_HEAD);
         let is_at_top = self
             .rows
@@ -215,7 +243,7 @@ impl Timeline {
             .is_none_or(|row| row.top >= scroll + covered);
         let anchor = self.rows_between(scroll + covered, f64::MAX).first();
         let (Some(anchor), false) = (anchor, is_at_top) else {
-            return (Self::new(items, width, None), scroll);
+            return (Self::with_scale(items, width, None, scale), scroll);
         };
         let positions: HashMap<u64, usize> = items
             .iter()
@@ -227,18 +255,18 @@ impl Timeline {
             (items[index].taken_at == old.taken_at).then_some(index)
         });
         let Some(index) = kept else {
-            return (Self::new(items, width, None), f64::MAX);
+            return (Self::with_scale(items, width, None, scale), f64::MAX);
         };
         let row_start = (width == self.width).then_some(index);
-        let timeline = Self::new(items, width, row_start);
+        let timeline = Self::with_scale(items, width, row_start, scale);
         let hidden = scroll + covered - anchor.top;
         let row = &timeline.rows[timeline.row_index(index)];
-        let scale = if hidden > 0.0 {
+        let ratio = if hidden > 0.0 {
             row.height / anchor.height
         } else {
             1.0
         };
-        let scroll = row.top + hidden * f64::from(scale) - covered;
+        let scroll = row.top + hidden * f64::from(ratio) - covered;
         (timeline, scroll)
     }
 }

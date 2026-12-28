@@ -38,6 +38,13 @@ impl App {
             (Icon::Sun, "Switch to light theme")
         };
         let theme = self.icon_button(icon, hint, palette, false, Some(Message::ToggleTheme));
+        let settings = self.icon_button(
+            Icon::Settings,
+            "Settings",
+            palette,
+            self.settings_open,
+            Some(Message::ToggleSettingsPanel),
+        );
         row![
             menu,
             (self.size.width >= MARKLESS_WINDOW).then(|| self.brand()),
@@ -46,6 +53,7 @@ impl App {
             self.rescan_button(),
             self.share_button(),
             theme,
+            settings,
         ]
         .spacing(8)
         .padding([10, 12])

@@ -40,6 +40,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.2" date="2026-12-28">
+      <description>
+        <p>New Settings panel: appearance, grid density, memory cache mode, video options, share port and cache cleanup.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-28">
       <description>
         <p>Faster HEIC and GPU video pipeline, balanced LRU caches and read-only Share hardening.</p>

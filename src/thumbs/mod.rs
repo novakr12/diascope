@@ -26,7 +26,7 @@ pub(crate) use heif::dimensions as heif_dimensions;
 use photo::Photo;
 pub(crate) use photo::is_heif;
 pub use video::SQUARE_PIXELS;
-pub use video::{VideoHwAccel, mark_hw_accel_failed, video_hw_accel};
+pub use video::{VideoHwAccel, mark_hw_accel_failed, set_hw_accel_enabled, video_hw_accel};
 
 /// MIME type of generated thumbnails.
 pub const JPEG_MIME: &str = "image/jpeg";
@@ -285,6 +285,41 @@ impl ThumbCache {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+
+    /// How many bytes the thumbnails kept in the cache folder take up.
+    pub fn disk_usage(&self) -> u64 {
+        let entries = std::fs::read_dir(&self.cache_dir).into_iter().flatten();
+        entries
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
+    /// Delete every thumbnail kept in the cache folder.
+    ///
+    /// The index stays: the thumbnails are simply generated again on the next
+    /// request. Returns how many bytes were freed.
+    pub fn clear_disk_cache(&self) -> u64 {
+        let mut freed = 0_u64;
+        let entries = std::fs::read_dir(&self.cache_dir).into_iter().flatten();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let doomed = name.ends_with(".jpg") || name.ends_with(".webp") || name.contains(".tmp");
+            if !doomed {
+                continue;
+            }
+            let size = entry.metadata().map_or(0, |metadata| metadata.len());
+            if std::fs::remove_file(entry.path()).is_ok() {
+                freed += size;
+            }
+        }
+        lock_unpoisoned(&self.frameless).clear();
+        freed
     }
 }
 

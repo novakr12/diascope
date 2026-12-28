@@ -81,6 +81,18 @@ pub struct AppSettings {
     pub share_key: Option<ShareKey>,
     /// Colours of the desktop window.
     pub theme: Option<ThemeChoice>,
+    /// How large the grid tiles are drawn.
+    pub grid_density: GridDensity,
+    /// How much memory the caches may hold.
+    pub memory_mode: MemoryMode,
+    /// Whether videos start playing on their own once they are opened.
+    pub autoplay_videos: bool,
+    /// Whether videos start without sound.
+    pub start_videos_muted: bool,
+    /// Whether videos are decoded on the GPU when one is available.
+    pub hardware_accel: bool,
+    /// Whether the library folder is watched for changes.
+    pub watch_folder: bool,
 }
 
 impl Default for AppSettings {
@@ -91,6 +103,78 @@ impl Default for AppSettings {
             share_port: DEFAULT_SHARE_PORT,
             share_key: None,
             theme: None,
+            grid_density: GridDensity::Normal,
+            memory_mode: MemoryMode::Balanced,
+            autoplay_videos: false,
+            start_videos_muted: false,
+            hardware_accel: true,
+            watch_folder: true,
+        }
+    }
+}
+
+/// How large the grid tiles are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GridDensity {
+    /// Smaller tiles, more photos at once.
+    Compact,
+    /// The default sizing.
+    #[default]
+    Normal,
+    /// Larger tiles, fewer photos at once.
+    Large,
+}
+
+impl GridDensity {
+    /// Factor applied to the tile sizing of the timeline.
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.75,
+            Self::Normal => 1.0,
+            Self::Large => 1.35,
+        }
+    }
+}
+
+/// How much memory the caches may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryMode {
+    /// Keep the caches small, for machines with little memory.
+    Low,
+    /// The default sizing.
+    #[default]
+    Balanced,
+    /// Keep more thumbnails and previews around.
+    High,
+}
+
+impl MemoryMode {
+    /// Bytes of decoded grid thumbnails kept in memory.
+    pub const fn grid_cache_bytes(self) -> usize {
+        match self {
+            Self::Low => 16 << 20,
+            Self::Balanced => 64 << 20,
+            Self::High => 192 << 20,
+        }
+    }
+
+    /// How many decoded previews the viewer keeps around.
+    pub const fn preview_entries(self) -> usize {
+        match self {
+            Self::Low => 4,
+            Self::Balanced => 12,
+            Self::High => 32,
+        }
+    }
+
+    /// Bytes of decoded previews the viewer keeps around.
+    pub const fn preview_bytes(self) -> usize {
+        match self {
+            Self::Low => 24 << 20,
+            Self::Balanced => 64 << 20,
+            Self::High => 192 << 20,
         }
     }
 }
@@ -299,7 +383,7 @@ fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
         cache_dir,
         host,
         port,
-        watch: !args.no_watch,
+        watch: !args.no_watch && settings.watch_folder,
         open_browser: args.open_browser,
         serve_only,
         explicit_port,
@@ -606,5 +690,18 @@ mod tests {
             let settings: AppSettings = serde_json::from_str(&saved).expect(key);
             assert_eq!((settings.share_port, settings.share_key), (9000, None));
         }
+    }
+
+    #[test]
+    fn an_older_settings_file_keeps_the_new_defaults() {
+        let settings: AppSettings =
+            serde_json::from_str("{\"share_port\": 8420}").expect("older settings should load");
+        assert_eq!(settings.share_port, 8420);
+        assert_eq!(settings.grid_density, GridDensity::Normal);
+        assert_eq!(settings.memory_mode, MemoryMode::Balanced);
+        assert!(settings.hardware_accel);
+        assert!(settings.watch_folder);
+        assert!(!settings.autoplay_videos);
+        assert!(!settings.start_videos_muted);
     }
 }

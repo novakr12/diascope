@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use axum::response::sse::Event;
@@ -22,11 +23,11 @@ use crate::thumbs::ThumbCache;
 pub struct AppState {
     served: Arc<RwLock<Served>>,
     pages: broadcast::Sender<Event>,
-    watch: bool,
+    watch: Arc<AtomicBool>,
     /// The optional LAN / Tailscale listener.
     share: ShareHandle,
     /// Preferred port for the LAN / Tailscale listener.
-    share_port: u16,
+    share_port: Arc<AtomicU16>,
     share_key: Arc<Mutex<Option<ShareKey>>>,
 }
 
@@ -63,12 +64,14 @@ impl AppState {
         }
         let library = ActiveLibrary::open(config.root_dir.clone(), &config.cache_dir)?;
         let state = Self {
-            watch: config.watch,
-            share_port: config.share_port,
+            watch: Arc::new(AtomicBool::new(config.watch)),
+            share_port: Arc::new(AtomicU16::new(config.share_port)),
             share_key: Arc::new(Mutex::new(config.share_key.clone())),
             ..Self::with_library(library)
         };
-        state.library().start_indexing(state.watch);
+        state
+            .library()
+            .start_indexing(state.watch.load(Ordering::Relaxed));
         Ok(state)
     }
 
@@ -78,9 +81,9 @@ impl AppState {
         Self {
             served: Arc::new(RwLock::new(Served { library, follower })),
             pages,
-            watch: false,
+            watch: Arc::new(AtomicBool::new(false)),
             share: ShareHandle::default(),
-            share_port: DEFAULT_SHARE_PORT,
+            share_port: Arc::new(AtomicU16::new(DEFAULT_SHARE_PORT)),
             share_key: Arc::default(),
         }
     }
@@ -119,7 +122,7 @@ impl AppState {
             library: library.clone(),
             follower,
         };
-        library.start_indexing(self.watch);
+        library.start_indexing(self.watch.load(Ordering::Relaxed));
         let _ = self.pages.send(events::reload_event());
 
         let root = library.root_dir;
@@ -143,7 +146,7 @@ impl AppState {
             .start(
                 SHARE_HOST,
                 build_shared_router(self.clone(), identity.token.clone()),
-                self.share_port,
+                self.share_port.load(Ordering::Relaxed),
                 identity,
             )
             .await
@@ -168,5 +171,15 @@ impl AppState {
     /// The port the library is shared on, if it is.
     pub async fn share_port(&self) -> Option<u16> {
         self.share.port().await
+    }
+
+    /// Prefer `port` for the LAN / Tailscale listener from now on.
+    pub fn set_share_port(&self, port: u16) {
+        self.share_port.store(port, Ordering::Relaxed);
+    }
+
+    /// Whether the library folder is watched for changes.
+    pub fn set_watch(&self, watch: bool) {
+        self.watch.store(watch, Ordering::Relaxed);
     }
 }

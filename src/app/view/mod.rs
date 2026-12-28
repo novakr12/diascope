@@ -1,5 +1,6 @@
 mod folder_list;
 mod photo;
+mod settings_panel;
 mod share_panel;
 mod sidebar;
 #[cfg(test)]
@@ -70,7 +71,12 @@ impl App {
         let notice = self.timeline.items.is_empty().then(|| self.notice());
         let photos = container(stack![grid, notice]).padding(iced::padding::left(14));
         let library = column![self.top_bar(), rule(palette), row![sidebar, photos]];
-        stack![library, self.share.is_open.then(|| self.share_layer())].into()
+        stack![
+            library,
+            self.share.is_open.then(|| self.share_layer()),
+            self.settings_open.then(|| self.settings_layer()),
+        ]
+        .into()
     }
 
     fn describe_empty_grid(&self) -> Notice<'_> {

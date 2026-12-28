@@ -36,6 +36,7 @@ pub struct Thumbnails {
     loading: HashMap<u64, task::Handle>,
     at_once: usize,
     clock: u64,
+    budget: usize,
 }
 
 impl Default for Thumbnails {
@@ -47,6 +48,7 @@ impl Default for Thumbnails {
             loading: HashMap::new(),
             at_once: cores.clamp(2, 4),
             clock: 0,
+            budget: READY_BUDGET_BYTES,
         }
     }
 }
@@ -68,6 +70,18 @@ impl Thumbnails {
     }
 
     pub fn retry_failed(&mut self) {
+        self.failed.clear();
+    }
+
+    /// How many bytes of decoded grid thumbnails may be kept in memory.
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+        self.evict_to(&HashSet::new(), budget);
+    }
+
+    /// Forget every decoded thumbnail, ready or not.
+    pub fn clear_ready(&mut self) {
+        self.ready.clear();
         self.failed.clear();
     }
 
@@ -131,7 +145,7 @@ impl Thumbnails {
     }
 
     fn evict_ready(&mut self, protected: &HashSet<u64>) {
-        self.evict_to(protected, READY_BUDGET_BYTES);
+        self.evict_to(protected, self.budget);
     }
 
     fn evict_to(&mut self, protected: &HashSet<u64>, budget: usize) {

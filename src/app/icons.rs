@@ -29,6 +29,7 @@ pub enum Icon {
     OpenWithSystem,
     Details,
     Copy,
+    Settings,
     Play,
     Pause,
     Volume,
@@ -90,6 +91,10 @@ impl Icon {
                 1.8,
                 r#"<rect x="9" y="9" width="11" height="11" rx="2.5"/>
                 <path d="M15 6.2V5.4A2.4 2.4 0 0 0 12.6 3H5.4A2.4 2.4 0 0 0 3 5.4v7.2A2.4 2.4 0 0 0 5.4 15h.8"/>"#,
+            ),
+            Self::Settings => (
+                1.75,
+                r#"<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>"#,
             ),
             Self::Play => (1.2, r##"<path d="M9 5.6 19 12 9 18.4z" fill="#fff"/>"##),
             Self::Pause => (2.0, r#"<path d="M8 5.5v13M16 5.5v13"/>"#),
@@ -224,7 +229,7 @@ impl<'a, Message: 'a> From<Symbol> for Element<'a, Message> {
 mod tests {
     use super::*;
 
-    const ICONS: [Icon; 20] = [
+    const ICONS: [Icon; 21] = [
         Icon::Menu,
         Icon::Brand,
         Icon::Search,
@@ -241,6 +246,7 @@ mod tests {
         Icon::OpenWithSystem,
         Icon::Details,
         Icon::Copy,
+        Icon::Settings,
         Icon::Play,
         Icon::Pause,
         Icon::Volume,

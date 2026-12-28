@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           diascope
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Private, folder-native photo and video gallery
 
@@ -84,6 +84,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Diascope.svg
 
 %changelog
+* Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.2-1
+- New Settings panel: appearance, grid density, memory cache mode, video options,
+  share port and cache cleanup
 * Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.1-1
 - Faster HEIC and GPU video pipeline, balanced LRU caches, read-only Share hardening
 * Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.0-1

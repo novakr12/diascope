@@ -22,12 +22,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use diascope::config::{Config, ThemeChoice, load_settings, update_settings};
+use diascope::config::{
+    Config, GridDensity, MemoryMode, ThemeChoice, load_settings, update_settings,
+};
 use diascope::db::{FolderEntry, LibraryStats, MediaItem, MediaKind, MediaQuery, TimelineItem};
 use diascope::scanner::{ScanEvent, Scanner};
 use diascope::server::{ActiveLibrary, AppState};
 use diascope::share::{ShareSession, detect_share_urls};
-use diascope::thumbs::{ThumbSize, safe_resolve_original};
+use diascope::thumbs::{ThumbSize, safe_resolve_original, set_hw_accel_enabled};
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Modifiers};
@@ -93,6 +95,20 @@ pub enum Message {
     SetSharing(bool),
     Shared(Result<Option<ShareSession>, String>),
     Copy(String, &'static str),
+
+    ToggleSettingsPanel,
+    SetTheme(Option<ThemeChoice>),
+    SetGridDensity(GridDensity),
+    SetMemoryMode(MemoryMode),
+    SetAutoplayVideos(bool),
+    SetStartVideosMuted(bool),
+    SetHardwareAccel(bool),
+    SetWatchFolder(bool),
+    SharePortChanged(String),
+    ApplySharePort,
+    CacheSizeLoaded(u64),
+    ClearThumbCache,
+    ThumbCacheCleared(u64),
 
     Open(usize),
     CloseViewer,
@@ -193,6 +209,15 @@ pub struct App {
     sidebar: Option<bool>,
     is_picking_folder: bool,
     share: Share,
+    grid_density: GridDensity,
+    memory_mode: MemoryMode,
+    autoplay_videos: bool,
+    start_videos_muted: bool,
+    hardware_accel: bool,
+    watch_folder: bool,
+    share_port_input: String,
+    settings_open: bool,
+    cache_bytes: Option<u64>,
     toast: Option<String>,
     toasts: u64,
 }
@@ -211,6 +236,15 @@ fn after(pause: Duration, message: Message) -> Task<Message> {
 
 impl App {
     fn new(served: AppState, shares: bool) -> (Self, Task<Message>) {
+        let settings = load_settings();
+        let mut thumbnails = Thumbnails::default();
+        thumbnails.set_budget(settings.memory_mode.grid_cache_bytes());
+        let mut preview_cache = PreviewCache::default();
+        preview_cache.set_limits(
+            settings.memory_mode.preview_entries(),
+            settings.memory_mode.preview_bytes(),
+        );
+        set_hw_accel_enabled(settings.hardware_accel);
         let app = Self {
             library: served.library(),
             served,
@@ -219,7 +253,7 @@ impl App {
             size: WINDOW_SIZE,
             scale: 1.0,
             is_fullscreen: false,
-            theme_choice: load_settings().theme,
+            theme_choice: settings.theme,
             system_theme: iced::theme::Mode::None,
             stats: LibraryStats::default(),
             is_scanning: true,
@@ -239,15 +273,24 @@ impl App {
             resized_from: None,
             is_resizing: false,
             scroll: 0.0,
-            thumbnails: Thumbnails::default(),
+            thumbnails,
             selected: None,
             viewer: None,
-            preview_cache: PreviewCache::default(),
+            preview_cache,
             video: None,
             flight: None,
             sidebar: None,
             is_picking_folder: false,
             share: Share::default(),
+            grid_density: settings.grid_density,
+            memory_mode: settings.memory_mode,
+            autoplay_videos: settings.autoplay_videos,
+            start_videos_muted: settings.start_videos_muted,
+            hardware_accel: settings.hardware_accel,
+            watch_folder: settings.watch_folder,
+            share_port_input: settings.share_port.to_string(),
+            settings_open: false,
+            cache_bytes: None,
             toast: None,
             toasts: 0,
         };
@@ -446,6 +489,7 @@ impl App {
             Message::ToggleSharePanel => {
                 self.share.is_open = !self.share.is_open;
                 if self.share.is_open {
+                    self.settings_open = false;
                     let session = self.share.session.as_ref();
                     self.share.links = session.map(share_links).unwrap_or_default();
                 }
@@ -459,6 +503,123 @@ impl App {
             Message::Shared(result) => self.shared(result),
             Message::Copy(text, note) => {
                 Task::batch([iced::clipboard::write(text), self.notify(note)])
+            }
+
+            Message::ToggleSettingsPanel => {
+                self.settings_open = !self.settings_open;
+                if !self.settings_open {
+                    return Task::none();
+                }
+                self.share.is_open = false;
+                self.cache_bytes = None;
+                let thumbs = Arc::clone(&self.library.thumbs);
+                Task::perform(blocking(move || Ok(thumbs.disk_usage())), |res| {
+                    Message::CacheSizeLoaded(res.unwrap_or(0))
+                })
+            }
+            Message::SetTheme(choice) => {
+                self.theme_choice = choice;
+                Task::future(update_settings(move |settings| settings.theme = choice)).discard()
+            }
+            Message::SetGridDensity(density) => {
+                self.grid_density = density;
+                (self.timeline, self.scroll) = self.timeline.rescaled(
+                    self.timeline_width(),
+                    self.scroll,
+                    density.scale(),
+                );
+                self.scroll = self.scroll.clamp(0.0, self.lowest_scroll());
+                Task::batch([
+                    self.load_thumbnails(),
+                    Task::future(update_settings(move |settings| {
+                        settings.grid_density = density;
+                    }))
+                    .discard(),
+                ])
+            }
+            Message::SetMemoryMode(mode) => {
+                self.memory_mode = mode;
+                self.thumbnails.set_budget(mode.grid_cache_bytes());
+                self.preview_cache
+                    .set_limits(mode.preview_entries(), mode.preview_bytes());
+                Task::future(update_settings(move |settings| settings.memory_mode = mode)).discard()
+            }
+            Message::SetAutoplayVideos(on) => {
+                self.autoplay_videos = on;
+                Task::future(update_settings(move |settings| {
+                    settings.autoplay_videos = on;
+                }))
+                .discard()
+            }
+            Message::SetStartVideosMuted(on) => {
+                self.start_videos_muted = on;
+                Task::future(update_settings(move |settings| {
+                    settings.start_videos_muted = on;
+                }))
+                .discard()
+            }
+            Message::SetHardwareAccel(on) => {
+                self.hardware_accel = on;
+                set_hw_accel_enabled(on);
+                Task::future(update_settings(move |settings| {
+                    settings.hardware_accel = on;
+                }))
+                .discard()
+            }
+            Message::SetWatchFolder(on) => {
+                self.watch_folder = on;
+                self.served.set_watch(on);
+                Task::future(update_settings(move |settings| {
+                    settings.watch_folder = on;
+                }))
+                .discard()
+            }
+            Message::SharePortChanged(text) => {
+                self.share_port_input = text.chars().filter(char::is_ascii_digit).take(5).collect();
+                Task::none()
+            }
+            Message::ApplySharePort => {
+                let port = self
+                    .share_port_input
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port >= 1);
+                let Some(port) = port else {
+                    return self.notify("Enter a port between 1 and 65535");
+                };
+                self.share_port_input = port.to_string();
+                self.served.set_share_port(port);
+                let save =
+                    Task::future(update_settings(move |settings| settings.share_port = port))
+                        .discard();
+                let note = if self.share.session.is_some() {
+                    "Share port saved — turn Share off and on to apply"
+                } else {
+                    "Share port saved"
+                };
+                Task::batch([save, self.notify(note)])
+            }
+            Message::CacheSizeLoaded(bytes) => {
+                self.cache_bytes = Some(bytes);
+                Task::none()
+            }
+            Message::ClearThumbCache => {
+                self.thumbnails.clear_ready();
+                self.preview_cache.clear();
+                let thumbs = Arc::clone(&self.library.thumbs);
+                Task::perform(blocking(move || Ok(thumbs.clear_disk_cache())), |res| {
+                    Message::ThumbCacheCleared(res.unwrap_or(0))
+                })
+            }
+            Message::ThumbCacheCleared(freed) => {
+                self.cache_bytes = Some(0);
+                Task::batch([
+                    self.notify(format!(
+                        "Cleared {} of cached thumbnails",
+                        format::bytes(freed)
+                    )),
+                    self.load_thumbnails(),
+                ])
             }
 
             Message::Open(index) => self.open(index),
@@ -541,15 +702,21 @@ impl App {
                     .as_ref()
                     .and_then(|viewer| viewer.media.as_ref())
                     .filter(|media| media.kind == MediaKind::Video);
+                let video_size = self.viewer.as_ref().map_or((0, 0), Viewer::video_size);
                 if let Some(media) = media
                     && let Some(video) = self.video.as_mut().filter(|video| video.media_id == id)
                 {
                     match safe_resolve_original(&self.library.root_dir, &media.rel_path) {
                         Ok(path) => {
                             video.set_source(path);
+                            let play = if self.autoplay_videos && !video.is_on() {
+                                video.toggle_play(video_size)
+                            } else {
+                                video.take_pending_play()
+                            };
                             return Task::batch([
                                 video.find_length().map(Message::VideoLength),
-                                video.take_pending_play().map(Message::VideoEvent),
+                                play.map(Message::VideoEvent),
                             ]);
                         }
                         Err(err) => video.error = Some(err),
@@ -690,7 +857,12 @@ impl App {
         self.resized_from = None;
         let selected = self.selected.map(|index| self.timeline.items[index].id);
         if std::mem::take(&mut self.starts_at_top) {
-            self.timeline = Timeline::new(items, self.timeline_width(), None);
+            self.timeline = Timeline::with_scale(
+                items,
+                self.timeline_width(),
+                None,
+                self.grid_density.scale(),
+            );
             self.scroll = 0.0;
             self.selected = None;
         } else {
@@ -844,6 +1016,7 @@ impl App {
             return Task::none();
         };
         self.share.is_open = false;
+        self.settings_open = false;
         self.thumbnails.cancel_loading();
         let mut viewer = Viewer::with_previews(
             index,
@@ -873,6 +1046,9 @@ impl App {
         self.video = item
             .filter(|item| item.is_video)
             .map(|item| VideoPlayer::new(item.id, item.duration_ms.map(u64::from)));
+        if let Some(video) = &mut self.video {
+            video.is_muted = self.start_videos_muted;
+        }
     }
 
     fn with_video(
@@ -1069,6 +1245,10 @@ impl App {
         let to: fn(&Timeline, usize) -> Option<usize> = match key.as_ref() {
             Key::Named(Named::Escape) => {
                 self.share.is_open = false;
+                if self.settings_open {
+                    self.settings_open = false;
+                    return Task::none();
+                }
                 self.selected = None;
                 return Task::none();
             }

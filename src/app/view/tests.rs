@@ -84,7 +84,11 @@ async fn the_top_bar_works_in_every_window_size() {
         assert_eq!(clicked(&app, "Photos"), ["SetKind(Some(Photo))"]);
         assert_eq!(clicked(&app, "Videos"), ["SetKind(Some(Video))"]);
         assert_eq!(clicked_at(&app, 29.0, 27.0), ["ToggleSidebar"]);
-        assert_eq!(clicked_at(&app, size.width - 29.0, 27.0), ["ToggleTheme"]);
+        assert_eq!(
+            clicked_at(&app, size.width - 29.0, 27.0),
+            ["ToggleSettingsPanel"]
+        );
+        assert_eq!(clicked_at(&app, size.width - 71.0, 27.0), ["ToggleTheme"]);
     }
     let app = TestApp::with_photos(LARGE);
     assert_eq!(clicked(&app, "Share"), ["ToggleSharePanel"]);
@@ -92,10 +96,10 @@ async fn the_top_bar_works_in_every_window_size() {
     let app = TestApp::with_photos(SMALL);
     assert!(!shows(&app, "Share"));
     assert_eq!(
-        clicked_at(&app, SMALL.width - 71.0, 27.0),
+        clicked_at(&app, SMALL.width - 113.0, 27.0),
         ["ToggleSharePanel"]
     );
-    assert_eq!(clicked_at(&app, SMALL.width - 113.0, 27.0), ["Rescan"]);
+    assert_eq!(clicked_at(&app, SMALL.width - 155.0, 27.0), ["Rescan"]);
 }
 
 #[tokio::test]

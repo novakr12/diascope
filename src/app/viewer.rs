@@ -101,15 +101,35 @@ fn key_of(item: TimelineItem) -> PhotoKey {
 }
 
 /// A least recently used cache of decoded previews, bounded in entries and bytes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PreviewCache {
     entries: HashMap<PhotoKey, (Picture, u64)>,
     clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            max_entries: MAX_PREVIEW_ENTRIES,
+            max_bytes: MAX_PREVIEW_BYTES,
+        }
+    }
 }
 
 impl PreviewCache {
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// How many previews, and how many bytes of them, are kept around.
+    pub fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.trim(&[]);
     }
 
     fn get(&self, key: &PhotoKey) -> Option<&Picture> {
@@ -138,7 +158,7 @@ impl PreviewCache {
             .values()
             .map(|(picture, _)| preview_bytes(picture))
             .sum();
-        while self.entries.len() > MAX_PREVIEW_ENTRIES || total > MAX_PREVIEW_BYTES {
+        while self.entries.len() > self.max_entries || total > self.max_bytes {
             let oldest = self
                 .entries
                 .iter()

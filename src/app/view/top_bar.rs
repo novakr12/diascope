@@ -85,16 +85,22 @@ impl App {
     fn search_field(&self) -> Element<'_, Message> {
         let palette = self.palette();
         let has_room = self.size.width >= NAMELESS_WINDOW;
+        let narrow = self.size.width < MARKLESS_WINDOW && !self.search.is_empty();
         let placeholder = if has_room {
             "Search photos, cameras…"
         } else {
             "Search"
         };
+        let padding = if narrow {
+            Padding::from([8, 10]).right(30)
+        } else {
+            Padding::from([8, 34])
+        };
         let input = text_input(placeholder, &self.search)
             .id(SEARCH_INPUT)
             .size(13)
             .line_height(LineHeight::Absolute(18.into()))
-            .padding(Padding::from([8, 34]))
+            .padding(padding)
             .style(theme::search_input(palette))
             .on_input(Message::SearchChanged)
             .on_submit(Message::SearchPaused(self.search_edits));
@@ -119,17 +125,30 @@ impl App {
                 ));
             Some(key.into())
         };
-        let glass = symbol(Icon::Search, 16.0, self.scale).color(palette.faint);
-        let decoration = row![glass, Space::new().width(Length::Fill), end]
-            .padding(iced::padding::left(11).right(5))
-            .height(Length::Fill)
-            .align_y(Alignment::Center);
+        let decoration = if narrow {
+            row![Space::new().width(Length::Fill), end]
+                .padding(iced::padding::right(5))
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+        } else {
+            let glass = symbol(Icon::Search, 16.0, self.scale).color(palette.faint);
+            row![glass, Space::new().width(Length::Fill), end]
+                .padding(iced::padding::left(11).right(5))
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+        };
         container(stack![input, decoration]).max_width(400).into()
     }
 
     fn kind_switch(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        let padding = if self.is_compact() { 9 } else { 12 };
+        let padding = if self.size.width < MARKLESS_WINDOW {
+            6
+        } else if self.is_compact() {
+            9
+        } else {
+            12
+        };
         let buttons = KINDS.map(|(label, kind)| {
             let is_on = kind == self.query.kind;
             let label = text(label).size(12.5).font(medium());

@@ -65,11 +65,16 @@ impl App {
             scroll: self.scroll,
             scale: self.scale,
             selected: self.selected,
+            multi_selected: &self.multi_selected,
+            starred: &self.starred,
             away: self.flight.as_ref().map(|flight| flight.id),
             palette,
         };
         let notice = self.timeline.items.is_empty().then(|| self.notice());
-        let photos = container(stack![grid, notice]).padding(iced::padding::left(14));
+        let scrubber = self.year_scrubber(palette);
+        let selection = self.selection_bar(palette);
+        let photos =
+            container(stack![grid, notice, scrubber, selection]).padding(iced::padding::left(14));
         let library = column![self.top_bar(), rule(palette), row![sidebar, photos]];
         stack![
             library,
@@ -183,6 +188,92 @@ impl App {
             .style(theme::quiet_button(palette, is_on))
             .on_press_maybe(message);
         tip(button, hint, palette)
+    }
+
+    fn year_scrubber(&self, palette: Palette) -> Option<Element<'_, Message>> {
+        let anchors = self.timeline.year_anchors();
+        if anchors.len() < 2 {
+            return None;
+        }
+        let mut rail = column![].spacing(2).align_x(Alignment::Center);
+        for (year, top) in anchors.into_iter().take(18) {
+            rail = rail.push(
+                button(text(format!("{year}")).size(10.5).font(medium()))
+                    .padding([2, 6])
+                    .style(theme::quiet_button(palette, false))
+                    .on_press(Message::ScrollTo(top)),
+            );
+        }
+        let pill = container(rail).padding([6, 4]).style(theme::outlined(
+            palette.raised,
+            palette.line_strong,
+            10.0,
+        ));
+        Some(
+            container(pill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_right(Length::Fill)
+                .center_y(Length::Fill)
+                .padding(iced::padding::right(20))
+                .into(),
+        )
+    }
+
+    fn selection_bar(&self, palette: Palette) -> Option<Element<'_, Message>> {
+        if self.multi_selected.is_empty() {
+            return None;
+        }
+        let count = self.multi_selected.len();
+        let ids: Vec<u64> = self
+            .multi_selected
+            .iter()
+            .filter_map(|&idx| self.timeline.items.get(idx).map(|i| i.id))
+            .collect();
+        let mut bar = row![
+            text(format!("{count} selected"))
+                .size(12.5)
+                .font(semibold())
+                .color(palette.text),
+            button(text("Star").size(12).font(medium()))
+                .padding([5, 10])
+                .style(theme::quiet_button(palette, false))
+                .on_press(Message::StarSelected),
+            button(text("Copy paths").size(12).font(medium()))
+                .padding([5, 10])
+                .style(theme::quiet_button(palette, false))
+                .on_press(Message::CopySelectedPaths),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if self.dropline_available {
+            bar = bar.push(
+                button(text("Send via Dropline").size(12).font(medium()))
+                    .padding([5, 10])
+                    .style(theme::primary_button(palette))
+                    .on_press(Message::SendToDropline(ids)),
+            );
+        }
+        bar = bar.push(
+            button(text("Clear").size(12).font(medium()))
+                .padding([5, 10])
+                .style(theme::quiet_button(palette, false))
+                .on_press(Message::ClearMultiSelect),
+        );
+        let card = container(bar).padding([8, 12]).style(theme::outlined(
+            palette.raised,
+            palette.line_strong,
+            12.0,
+        ));
+        Some(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .align_bottom(Length::Fill)
+                .padding(iced::padding::bottom(18))
+                .into(),
+        )
     }
 }
 

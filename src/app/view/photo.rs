@@ -73,9 +73,76 @@ impl App {
         } else {
             "Open in another program"
         };
+        let is_starred = self.starred.contains(&viewer.item.id);
+        let star_btn =
+            tip(
+                button(
+                    container(text(if is_starred { "★" } else { "☆" }).size(16).color(
+                        if is_starred {
+                            Color::from_rgb8(0xFB, 0xBF, 0x24)
+                        } else {
+                            VIEWER.text
+                        },
+                    ))
+                    .center(Length::Fill),
+                )
+                .width(34)
+                .height(34)
+                .padding(0)
+                .style(theme::quiet_button(VIEWER, is_starred))
+                .on_press(Message::ToggleStar(viewer.item.id)),
+                if is_starred {
+                    "Remove from Favorites (F)"
+                } else {
+                    "Add to Favorites (F)"
+                },
+                VIEWER,
+            );
+        let slideshow_btn = tip(
+            button(
+                container(
+                    text(if self.slideshow { "Pause" } else { "Play" })
+                        .size(11.5)
+                        .font(medium()),
+                )
+                .center_y(Length::Fill),
+            )
+            .height(30)
+            .padding([0, 9])
+            .style(theme::quiet_button(VIEWER, self.slideshow))
+            .on_press(Message::ToggleSlideshow),
+            "Slideshow (S)",
+            VIEWER,
+        );
+        let copy_btn = (!viewer.item.is_video).then(|| {
+            tip(
+                button(container(text("Copy").size(11.5).font(medium())).center_y(Length::Fill))
+                    .height(30)
+                    .padding([0, 9])
+                    .style(theme::quiet_button(VIEWER, false))
+                    .on_press(Message::CopyCurrentImage),
+                "Copy image (Ctrl+C)",
+                VIEWER,
+            )
+        });
+        let dropline_btn = self.dropline_available.then(|| {
+            tip(
+                button(container(text("Send").size(11.5).font(medium())).center_y(Length::Fill))
+                    .height(30)
+                    .padding([0, 9])
+                    .style(theme::quiet_button(VIEWER, false))
+                    .on_press(Message::SendToDropline(vec![viewer.item.id])),
+                "Send to device via Dropline",
+                VIEWER,
+            )
+        });
         row![
             title,
             row![
+                star_btn,
+                slideshow_btn,
+                copy_btn,
+                dropline_btn,
                 tool(Icon::Zoom, zoom_hint, viewer.is_zoomed(), zoom),
                 tool(
                     Icon::OpenWithSystem,
@@ -85,7 +152,7 @@ impl App {
                 ),
                 tool(
                     Icon::Folder,
-                    "Show in folder",
+                    "Show in folder (O)",
                     false,
                     Some(Message::ShowInFolder)
                 ),
@@ -102,7 +169,8 @@ impl App {
                     Some(Message::CloseViewer)
                 ),
             ]
-            .spacing(4),
+            .spacing(4)
+            .align_y(Alignment::Center),
         ]
         .spacing(12)
         .height(PHOTO_BAR - 1.0)

@@ -17,6 +17,8 @@ pub struct MediaQuery {
     pub q: Option<String>,
     /// Only photos or only videos.
     pub kind: Option<MediaKind>,
+    /// Only items starred in Diascope's private cache DB.
+    pub starred_only: bool,
     /// Cursor: `taken_at` of the last item of the previous page.
     pub before_taken: Option<i64>,
     /// Cursor: `id` of the last item of the previous page.
@@ -150,6 +152,10 @@ fn media_sql(
     if let Some(kind) = query.kind {
         index = "media_by_kind";
         clauses.push(format!("kind = {}", bind(kind.as_str().to_owned().into())));
+    }
+
+    if query.starred_only {
+        clauses.push("id IN (SELECT id FROM starred)".to_owned());
     }
 
     if let Some(folder) = folder_filter(query) {

@@ -17,6 +17,7 @@ mod video;
 mod view;
 mod viewer;
 
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -133,6 +134,20 @@ pub enum Message {
     OpenWithSystem,
     ShowInFolder,
     Opened(Result<(), String>),
+    CopyCurrentImage,
+    ImageCopied(Result<(), String>),
+    ToggleStarFilter,
+    ToggleStar(u64),
+    StarToggled(u64, Result<bool, String>),
+    StarredLoaded(HashSet<u64>),
+    ToggleSlideshow,
+    SlideshowTick,
+    SelectTile(usize, bool, bool),
+    ClearMultiSelect,
+    StarSelected,
+    CopySelectedPaths,
+    SendToDropline(Vec<u64>),
+    DroplineSent(Result<usize, String>),
 
     Key(Key, Modifiers),
     WindowOpened(window::Id, Size),
@@ -201,6 +216,11 @@ pub struct App {
     scroll: f64,
     thumbnails: Thumbnails,
     selected: Option<usize>,
+    multi_selected: HashSet<usize>,
+    multi_anchor: Option<usize>,
+    starred: HashSet<u64>,
+    slideshow: bool,
+    dropline_available: bool,
     viewer: Option<Viewer>,
     preview_cache: PreviewCache,
     video: Option<VideoPlayer>,
@@ -275,6 +295,11 @@ impl App {
             scroll: 0.0,
             thumbnails,
             selected: None,
+            multi_selected: HashSet::new(),
+            multi_anchor: None,
+            starred: HashSet::new(),
+            slideshow: false,
+            dropline_available: dialogs::dropline_available(),
             viewer: None,
             preview_cache,
             video: None,
@@ -304,7 +329,13 @@ impl App {
         } else {
             system::theme().map(Message::SystemTheme)
         };
-        (app, Task::batch([share, theme]))
+        let starred = {
+            let db = app.library.db.clone();
+            Task::perform(blocking(move || db.starred_ids()), |res| {
+                Message::StarredLoaded(res.unwrap_or_default())
+            })
+        };
+        (app, Task::batch([share, theme, starred]))
     }
 
     fn palette(&self) -> Palette {
@@ -329,9 +360,13 @@ impl App {
 
     fn is_filtered(&self) -> bool {
         let MediaQuery {
-            folder, q, kind, ..
+            folder,
+            q,
+            kind,
+            starred_only,
+            ..
         } = &self.query;
-        folder.is_some() || q.is_some() || kind.is_some()
+        folder.is_some() || q.is_some() || kind.is_some() || *starred_only
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -765,6 +800,217 @@ impl App {
             Message::ShowInFolder => self.with_original(dialogs::show_in_folder),
             Message::Opened(Ok(())) => Task::none(),
             Message::Opened(Err(err)) => self.notify(err),
+            Message::CopyCurrentImage => {
+                let Some(media) = self
+                    .viewer
+                    .as_ref()
+                    .and_then(|viewer| viewer.media.as_ref())
+                else {
+                    return Task::none();
+                };
+                if media.kind == MediaKind::Video {
+                    return self.notify("Cannot copy a video to the clipboard");
+                }
+                let (root, rel_path) = (self.library.root_dir.clone(), media.rel_path.clone());
+                let work = blocking(move || {
+                    dialogs::copy_image_to_clipboard(safe_resolve_original(&root, &rel_path)?)
+                });
+                Task::perform(work, Message::ImageCopied)
+            }
+            Message::ImageCopied(Ok(())) => self.notify("Image copied to clipboard"),
+            Message::ImageCopied(Err(err)) => self.notify(err),
+            Message::ToggleStarFilter => {
+                self.query.starred_only = !self.query.starred_only;
+                self.multi_selected.clear();
+                self.reload()
+            }
+            Message::ToggleStar(id) => {
+                let db = self.library.db.clone();
+                let media_id = format!("{id:016x}");
+                Task::perform(
+                    blocking(move || db.toggle_star(&media_id)),
+                    move |res| Message::StarToggled(id, res),
+                )
+            }
+            Message::StarToggled(id, Ok(is_starred)) => {
+                if is_starred {
+                    self.starred.insert(id);
+                } else {
+                    self.starred.remove(&id);
+                }
+                let msg = if is_starred {
+                    "Added to Favorites"
+                } else {
+                    "Removed from Favorites"
+                };
+                let reload = if self.query.starred_only && !is_starred {
+                    self.reload()
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.notify(msg), reload])
+            }
+            Message::StarToggled(_, Err(err)) => self.notify(err),
+            Message::StarredLoaded(ids) => {
+                self.starred = ids;
+                Task::none()
+            }
+            Message::ToggleSlideshow => {
+                if self.viewer.is_some() {
+                    self.slideshow = !self.slideshow;
+                    let msg = if self.slideshow {
+                        "Slideshow started (S to pause)"
+                    } else {
+                        "Slideshow paused"
+                    };
+                    self.notify(msg)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SlideshowTick => {
+                if !self.slideshow {
+                    return Task::none();
+                }
+                let Some(viewer) = &self.viewer else {
+                    self.slideshow = false;
+                    return Task::none();
+                };
+                if viewer.index + 1 < self.timeline.items.len() {
+                    self.update(Message::Step(1))
+                } else {
+                    self.slideshow = false;
+                    self.notify("Slideshow finished")
+                }
+            }
+            Message::SelectTile(index, _ctrl, shift) => {
+                if shift {
+                    if let Some(anchor) = self.multi_anchor {
+                        let (lo, hi) = if anchor <= index {
+                            (anchor, index)
+                        } else {
+                            (index, anchor)
+                        };
+                        for i in lo..=hi {
+                            if i < self.timeline.items.len() {
+                                self.multi_selected.insert(i);
+                            }
+                        }
+                    } else {
+                        self.multi_selected.insert(index);
+                        self.multi_anchor = Some(index);
+                    }
+                } else if !self.multi_selected.remove(&index) {
+                    self.multi_selected.insert(index);
+                    self.multi_anchor = Some(index);
+                }
+                Task::none()
+            }
+            Message::ClearMultiSelect => {
+                self.multi_selected.clear();
+                self.multi_anchor = None;
+                Task::none()
+            }
+            Message::StarSelected => {
+                let ids: Vec<u64> = self
+                    .multi_selected
+                    .iter()
+                    .filter_map(|&idx| self.timeline.items.get(idx).map(|i| i.id))
+                    .collect();
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let all_starred = ids.iter().all(|id| self.starred.contains(id));
+                let target = !all_starred;
+                for &id in &ids {
+                    if target {
+                        self.starred.insert(id);
+                    } else {
+                        self.starred.remove(&id);
+                    }
+                }
+                let db = self.library.db.clone();
+                let hex_ids: Vec<String> = ids.iter().map(|id| format!("{id:016x}")).collect();
+                let count = ids.len();
+                self.multi_selected.clear();
+                self.multi_anchor = None;
+                let save = Task::future(blocking(move || db.set_starred(&hex_ids, target))).discard();
+                let msg = if target {
+                    format!("Starred {count} items")
+                } else {
+                    format!("Unstarred {count} items")
+                };
+                let reload = if self.query.starred_only && !target {
+                    self.reload()
+                } else {
+                    Task::none()
+                };
+                Task::batch([save, self.notify(msg), reload])
+            }
+            Message::CopySelectedPaths => {
+                let ids: Vec<String> = self
+                    .multi_selected
+                    .iter()
+                    .filter_map(|&idx| self.timeline.items.get(idx).map(TimelineItem::media_id))
+                    .collect();
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let db = self.library.db.clone();
+                let root = self.library.root_dir.clone();
+                self.multi_selected.clear();
+                self.multi_anchor = None;
+                Task::perform(
+                    blocking(move || {
+                        let mut paths = Vec::new();
+                        for id in ids {
+                            if let Some(item) = db.get_by_id(&id)?
+                                && let Ok(path) = safe_resolve_original(&root, &item.rel_path)
+                            {
+                                paths.push(path.to_string_lossy().into_owned());
+                            }
+                        }
+                        Ok(paths.join("\n"))
+                    }),
+                    |res| match res {
+                        Ok(joined) if !joined.is_empty() => {
+                            Message::Copy(joined, "Copied paths to clipboard")
+                        }
+                        _ => Message::Opened(Err("Could not resolve selected paths".to_owned())),
+                    },
+                )
+            }
+            Message::SendToDropline(ids) => {
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let db = self.library.db.clone();
+                let root = self.library.root_dir.clone();
+                let hex_ids: Vec<String> = ids.into_iter().map(|id| format!("{id:016x}")).collect();
+                Task::perform(
+                    blocking(move || {
+                        let mut paths = Vec::new();
+                        for id in hex_ids {
+                            if let Some(item) = db.get_by_id(&id)? {
+                                paths.push(safe_resolve_original(&root, &item.rel_path)?);
+                            }
+                        }
+                        let count = paths.len();
+                        dialogs::send_via_dropline(paths)?;
+                        Ok(count)
+                    }),
+                    Message::DroplineSent,
+                )
+            }
+            Message::DroplineSent(Ok(count)) => {
+                let label = if count == 1 {
+                    "Sent 1 item to Dropline".to_owned()
+                } else {
+                    format!("Sent {count} items to Dropline")
+                };
+                self.notify(label)
+            }
+            Message::DroplineSent(Err(err)) => self.notify(err),
 
             Message::Key(key, modifiers) => self.key_pressed(&key, modifiers),
             Message::WindowOpened(id, size) => {
@@ -1098,6 +1344,7 @@ impl App {
     }
 
     fn close_viewer(&mut self) -> Task<Message> {
+        self.slideshow = false;
         let Some(viewer) = self.viewer.take() else {
             return Task::none();
         };
@@ -1209,7 +1456,13 @@ impl App {
             };
             return window::set_mode(id, mode);
         }
-        if modifiers.command() || modifiers.alt() {
+        if modifiers.command() {
+            if self.viewer.is_some() && matches!(key.as_ref(), Key::Character("c" | "C")) {
+                return self.update(Message::CopyCurrentImage);
+            }
+            return Task::none();
+        }
+        if modifiers.alt() {
             return Task::none();
         }
         if self.viewer.is_some() {
@@ -1222,12 +1475,27 @@ impl App {
     fn viewer_key(&mut self, key: &Key) -> Task<Message> {
         let message = match key.as_ref() {
             Key::Named(Named::Escape) => Message::CloseViewer,
-            Key::Named(Named::ArrowLeft) => Message::Step(-1),
-            Key::Named(Named::ArrowRight) => Message::Step(1),
+            Key::Named(Named::ArrowLeft) => {
+                self.slideshow = false;
+                Message::Step(-1)
+            }
+            Key::Named(Named::ArrowRight) => {
+                self.slideshow = false;
+                Message::Step(1)
+            }
             Key::Named(Named::Enter) if self.video.is_some() => Message::OpenWithSystem,
             Key::Named(Named::Space) if self.video.is_some() => Message::VideoToggle,
             Key::Character("m" | "M") if self.video.is_some() => Message::VideoMute,
             Key::Character("i" | "I") => Message::ToggleDetails,
+            Key::Character("o" | "O") => Message::ShowInFolder,
+            Key::Character("f" | "F") => {
+                if let Some(viewer) = &self.viewer {
+                    Message::ToggleStar(viewer.item.id)
+                } else {
+                    return Task::none();
+                }
+            }
+            Key::Character("s" | "S") => Message::ToggleSlideshow,
             Key::Character("z" | "Z") => Message::ToggleZoom(Vector::ZERO),
             Key::Character("+" | "=") => Message::StepZoom(ZOOM_STEP),
             Key::Character("-" | "_") => Message::StepZoom(1.0 / ZOOM_STEP),
@@ -1247,6 +1515,11 @@ impl App {
                 self.share.is_open = false;
                 if self.settings_open {
                     self.settings_open = false;
+                    return Task::none();
+                }
+                if !self.multi_selected.is_empty() {
+                    self.multi_selected.clear();
+                    self.multi_anchor = None;
                     return Task::none();
                 }
                 self.selected = None;
@@ -1287,9 +1560,15 @@ impl App {
             library: self.library_number,
             scanner: self.library.scanner.clone(),
         };
+        let slideshow = if self.slideshow && self.viewer.is_some() {
+            iced::time::every(Duration::from_secs(4)).map(|_| Message::SlideshowTick)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             Subscription::run_with(scans, scan_messages),
             appearance::changes().map(Message::SystemTheme),
+            slideshow,
             event::listen_with(|event, status, id| match event {
                 Event::Window(window::Event::Opened { size, .. }) => {
                     Some(Message::WindowOpened(id, size))

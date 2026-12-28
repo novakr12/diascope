@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use iced::advanced::graphics::core::touch;
@@ -30,6 +30,8 @@ pub struct Grid<'a> {
     pub scroll: f64,
     pub scale: f32,
     pub selected: Option<usize>,
+    pub multi_selected: &'a HashSet<usize>,
+    pub starred: &'a HashSet<u64>,
     pub away: Option<u64>,
     pub palette: Palette,
 }
@@ -41,6 +43,7 @@ struct State {
     hovered: Option<usize>,
     grab: Option<f32>,
     finger: Option<Finger>,
+    modifiers: keyboard::Modifiers,
 }
 
 struct Finger {
@@ -326,6 +329,9 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                     shell.request_redraw();
                 }
             }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = *modifiers;
+            }
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) => state.glide.stop(),
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
                 match *delta {
@@ -361,7 +367,18 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                     shell.publish(Message::ScrollTo(scroll));
                     shell.capture_event();
                 } else if let Some(index) = self.tile_under(point, bounds) {
-                    shell.publish(Message::Open(index));
+                    if state.modifiers.command()
+                        || state.modifiers.shift()
+                        || !self.multi_selected.is_empty()
+                    {
+                        shell.publish(Message::SelectTile(
+                            index,
+                            state.modifiers.command(),
+                            state.modifiers.shift(),
+                        ));
+                    } else {
+                        shell.publish(Message::Open(index));
+                    }
                     shell.capture_event();
                 }
             }
@@ -445,7 +462,29 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                 if self.timeline.items[tile.index].is_video {
                     self.draw_video_badge(renderer, tile, *place);
                 }
-                let ring = if self.selected == Some(tile.index) {
+                if self.starred.contains(&self.timeline.items[tile.index].id) {
+                    let badge = Rectangle {
+                        x: place.x + place.width - 14.0,
+                        y: place.y + 6.0,
+                        width: 8.0,
+                        height: 8.0,
+                    };
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: badge,
+                            border: Border {
+                                radius: 4.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                            },
+                            ..Quad::default()
+                        },
+                        Color::from_rgb8(0xFB, 0xBF, 0x24),
+                    );
+                }
+                let ring = if self.multi_selected.contains(&tile.index)
+                    || self.selected == Some(tile.index)
+                {
                     Some((3.0, self.palette.focus))
                 } else {
                     (state.hovered == Some(tile.index)).then_some((2.0, self.palette.ring))

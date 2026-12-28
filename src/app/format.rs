@@ -79,6 +79,10 @@ fn date_of(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+pub fn year_of(taken_at: i64) -> Option<i64> {
+    Moment::of(taken_at).map(|m| m.year)
+}
+
 pub fn month_of(taken_at: i64) -> Option<(i64, u32)> {
     Moment::of(taken_at).map(|moment| (moment.year, moment.month))
 }

@@ -45,11 +45,33 @@ impl App {
             self.settings_open,
             Some(Message::ToggleSettingsPanel),
         );
+        let starred = {
+            let is_on = self.query.starred_only;
+            let btn = button(
+                container(
+                    text(if is_on { "★" } else { "☆" })
+                        .size(15)
+                        .color(if is_on {
+                            Color::from_rgb8(0xFB, 0xBF, 0x24)
+                        } else {
+                            palette.muted
+                        }),
+                )
+                .center(Length::Fill),
+            )
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(theme::quiet_button(palette, is_on))
+            .on_press(Message::ToggleStarFilter);
+            tip(btn, "Favorites", palette)
+        };
         row![
             menu,
             (self.size.width >= MARKLESS_WINDOW).then(|| self.brand()),
             container(self.search_field()).width(Length::Fill),
             self.kind_switch(),
+            starred,
             self.rescan_button(),
             self.share_button(),
             theme,

@@ -239,6 +239,128 @@ pub fn show_in_folder(path: PathBuf) -> Result<(), String> {
         .ok_or_else(|| "The system could not open the folder.".to_owned())
 }
 
+pub fn dropline_available() -> bool {
+    let exe = if cfg!(target_os = "windows") {
+        "dropline.exe"
+    } else {
+        "dropline"
+    };
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
+}
+
+pub fn send_via_dropline(paths: Vec<PathBuf>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No files selected.".to_owned());
+    }
+    let mut cmd = Command::new("dropline");
+    cmd.arg("send")
+        .args(&paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(drop)
+        .map_err(|err| format!("Could not launch Dropline: {err}"))
+}
+
+pub fn copy_image_to_clipboard(path: PathBuf) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        let mime = match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => "image/png",
+        };
+        let bytes = if mime == "image/png"
+            || mime == "image/jpeg"
+            || mime == "image/webp"
+            || mime == "image/gif"
+        {
+            std::fs::read(&path).map_err(|err| format!("Could not read image: {err}"))?
+        } else {
+            return Err("Unsupported image format for clipboard.".to_owned());
+        };
+        let try_tool = |program: &str, args: &[&str]| -> Result<(), String> {
+            let mut child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| err.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&bytes).map_err(|err| err.to_string())?;
+            }
+            let status = child.wait().map_err(|err| err.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("{program} exited with {status}"))
+            }
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && try_tool("wl-copy", &["--type", mime]).is_ok()
+        {
+            return Ok(());
+        }
+        try_tool("xclip", &["-selection", "clipboard", "-t", mime])
+            .or_else(|_| try_tool("wl-copy", &["--type", mime]))
+            .map_err(|_| "Install wl-copy or xclip to copy images.".to_owned())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            Add-Type -AssemblyName System.Drawing; \
+            $img = [System.Drawing.Image]::FromFile($env:DIASCOPE_IMG); \
+            [System.Windows.Forms.Clipboard]::SetImage($img); \
+            $img.Dispose()";
+        let status = windows_program(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+            .ok_or_else(|| "PowerShell not available.".to_owned())?
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .env("DIASCOPE_IMG", without_prefix(&path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|err| format!("Could not copy image: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Could not copy image to clipboard.".to_owned())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "set the clipboard to (read (POSIX file {:?}) as TIFF picture)",
+            path.to_string_lossy()
+        );
+        let status = Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|err| format!("Could not copy image: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Could not copy image to clipboard.".to_owned())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
+        Err("Copying images is not supported on this platform.".to_owned())
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::ffi::OsStr;

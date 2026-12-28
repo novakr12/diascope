@@ -76,6 +76,22 @@ fn day_of(item: &TimelineItem) -> Option<i64> {
 }
 
 impl Timeline {
+    pub fn year_anchors(&self) -> Vec<(i64, f64)> {
+        let mut out: Vec<(i64, f64)> = Vec::new();
+        for day in &self.days {
+            let Some(item) = self.items.get(day.items.start) else {
+                continue;
+            };
+            let Some(year) = super::format::year_of(item.taken_at) else {
+                continue;
+            };
+            if out.last().is_none_or(|(last, _)| *last != year) {
+                out.push((year, day.top));
+            }
+        }
+        out
+    }
+
     pub fn new(items: Vec<TimelineItem>, width: f32, row_start: Option<usize>) -> Self {
         Self::with_scale(items, width, row_start, 1.0)
     }

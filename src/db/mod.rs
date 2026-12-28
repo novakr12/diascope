@@ -54,6 +54,10 @@ CREATE INDEX IF NOT EXISTS media_by_date ON media (taken_at DESC, id DESC, folde
 CREATE INDEX IF NOT EXISTS media_by_kind ON media (kind, taken_at DESC, id DESC, folder);
 CREATE INDEX IF NOT EXISTS media_by_folder
     ON media (folder, taken_at DESC, id DESC, kind, size_bytes);
+CREATE TABLE IF NOT EXISTS starred (
+    id          TEXT    PRIMARY KEY,
+    starred_at  INTEGER NOT NULL
+);
 ";
 
 const WALL_CLOCK_DATES: i64 = 1;
@@ -324,6 +328,84 @@ impl Db {
         stmt.query_row(params![id], row_to_item)
             .optional()
             .map_err(sql_err)
+    }
+
+    /// All starred media ids (as parsed `u64` timeline ids) stored in Diascope's private cache DB.
+    pub fn starred_ids(&self) -> Result<HashSet<u64>, String> {
+        let reader = lock(&self.reader)?;
+        let mut stmt = reader
+            .prepare_cached("SELECT id FROM starred")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let id = row.map_err(sql_err)?;
+            if let Ok(parsed) = u64::from_str_radix(&id, 16) {
+                out.insert(parsed);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Toggle whether `id` is starred in the private SQLite cache. Returns the new starred state.
+    pub fn toggle_star(&self, id: &str) -> Result<bool, String> {
+        let writer = lock(&self.writer)?;
+        let exists: bool = writer
+            .prepare_cached("SELECT 1 FROM starred WHERE id = ?1")
+            .map_err(sql_err)?
+            .query_row(params![id], |_| Ok(true))
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
+        if exists {
+            writer
+                .execute("DELETE FROM starred WHERE id = ?1", params![id])
+                .map_err(sql_err)?;
+            Ok(false)
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            writer
+                .execute(
+                    "INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)",
+                    params![id, now],
+                )
+                .map_err(sql_err)?;
+            Ok(true)
+        }
+    }
+
+    /// Batch-star or unstar a list of media ids in the private SQLite cache.
+    pub fn set_starred(&self, ids: &[String], starred: bool) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut writer = lock(&self.writer)?;
+        let tx = writer.transaction().map_err(sql_err)?;
+        if starred {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut stmt = tx
+                .prepare_cached("INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)")
+                .map_err(sql_err)?;
+            for id in ids {
+                stmt.execute(params![id, now]).map_err(sql_err)?;
+            }
+        } else {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM starred WHERE id = ?1")
+                .map_err(sql_err)?;
+            for id in ids {
+                stmt.execute(params![id]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)
     }
 }
 

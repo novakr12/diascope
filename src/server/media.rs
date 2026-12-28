@@ -59,6 +59,7 @@ pub(super) fn media_query(params: &HashMap<String, String>) -> MediaQuery {
         kind: params
             .get("kind")
             .and_then(|kind| MediaKind::from_label(kind)),
+        starred_only: false,
         before_taken: number("before_taken").and_then(|value| value.parse().ok()),
         before_id: params.get("before_id").cloned(),
         limit: number("limit")

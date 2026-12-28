@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 use super::command::run_command_with_timeout;
 use super::walk::FoundFile;
 use crate::db::{MediaItem, MediaKind, media_id};
-use crate::thumbs::is_heif;
+use crate::thumbs::{heif_dimensions, is_heif};
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -82,6 +82,11 @@ fn enrich_photo(item: &mut MediaItem, path: &Path) {
 }
 
 fn probe_dimensions(path: &Path) -> (u32, u32) {
+    if is_heif(path)
+        && let Some(size) = heif_dimensions(path)
+    {
+        return size;
+    }
     if let Ok(size) = imagesize::size(path) {
         return (
             u32::try_from(size.width).unwrap_or(u32::MAX),

@@ -38,6 +38,7 @@ const SLIDE_GAP: f32 = 16.0;
 const ZOOM_MS: u64 = 160;
 pub const STAGE_COLOR: Color = Color::from_rgb8(8, 8, 10);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const PAN_MARGIN: f32 = 256.0;
 
 #[derive(Clone, PartialEq)]
 pub struct Picture(pub Arc<RgbImage>);
@@ -74,11 +75,24 @@ pub struct Viewer {
     original: Option<(u32, Picture)>,
     loading: HashMap<(PhotoKey, ThumbSize), task::Handle>,
     failed: HashMap<(PhotoKey, ThumbSize), String>,
-    frame: RefCell<Option<(FrameKey, Option<Frame>)>>,
+    is_panning: bool,
+    frame: RefCell<Option<CachedFrame>>,
 }
 
 type PhotoKey = (u64, i64);
-type FrameKey = (PhotoKey, Option<u32>, Zoom, bool, Size, f32);
+
+/// The last frame drawn, together with everything that shaped it.
+#[derive(Debug)]
+struct CachedFrame {
+    photo: PhotoKey,
+    original: Option<u32>,
+    zoom_scale: f32,
+    stage: Size,
+    scale: f32,
+    pan: Vector,
+    sharp: bool,
+    frame: Option<Frame>,
+}
 
 fn key_of(item: TimelineItem) -> PhotoKey {
     (item.id, item.mtime_ns)
@@ -113,6 +127,7 @@ impl Viewer {
             original: None,
             loading: HashMap::new(),
             failed: HashMap::new(),
+            is_panning: false,
             frame: RefCell::default(),
         }
     }
@@ -136,6 +151,7 @@ impl Viewer {
         self.media = None;
         self.zoom = FITTED;
         self.zooming = None;
+        self.is_panning = false;
         self.original = None;
     }
 
@@ -183,6 +199,7 @@ impl Viewer {
         let from = self.zoom;
         self.stop_zooming();
         self.zoom_to(self.zoom.scale * factor, at);
+        self.is_panning = false;
         let to = std::mem::replace(&mut self.zoom, from);
         self.zooming = (from != to).then(|| (Motion::new(ZOOM_MS), from, to));
     }
@@ -209,6 +226,7 @@ impl Viewer {
         self.stage = stage;
         self.scale = scale;
         self.slide = None;
+        self.is_panning = false;
         self.stop_zooming();
         self.zoom.pan = self.within_reach(self.zoom);
     }
@@ -250,6 +268,7 @@ impl Viewer {
 
     pub fn zoom_to(&mut self, scale: f32, at: Vector) {
         self.stop_zooming();
+        self.is_panning = false;
         let scale = scale.clamp(1.0, self.highest_zoom());
         let scale = if scale < 1.03 { 1.0 } else { scale };
         let ratio = scale / self.zoom.scale;
@@ -264,9 +283,14 @@ impl Viewer {
     }
 
     pub fn pan_by(&mut self, distance: Vector) {
+        self.is_panning = true;
         self.stop_zooming();
         let pan = self.zoom.pan + distance;
         self.zoom.pan = self.within_reach(Zoom { pan, ..self.zoom });
+    }
+
+    pub fn end_pan(&mut self) {
+        self.is_panning = false;
     }
 
     pub fn wanted(
@@ -380,26 +404,72 @@ impl Viewer {
 
     fn frame(&self) -> Option<Frame> {
         let picture = self.picture()?;
-        let key = (
-            key_of(self.item),
-            self.original.as_ref().map(|(edge, _)| *edge),
-            self.zoom,
-            self.zooming.is_some(),
-            self.stage,
-            self.scale,
-        );
+        let photo = key_of(self.item);
+        let original = self.original.as_ref().map(|(edge, _)| *edge);
+        let sharp = self.zooming.is_none() && !self.is_panning;
+        let place = self.place();
+        let stage = self.stage * self.scale;
+        let screen = Rectangle::with_size(Size::new(stage.width.floor(), stage.height.floor()));
+        let visible = place.intersection(&screen);
         let mut last = self.frame.borrow_mut();
-        if let Some((_, frame)) = last.as_ref().filter(|(drawn, _)| *drawn == key) {
-            return frame.clone();
+        if let Some(cached) = last.as_ref()
+            && cached.photo == photo
+            && cached.original == original
+            && cached.zoom_scale == self.zoom.scale
+            && cached.stage == self.stage
+            && cached.scale == self.scale
+            && (!sharp || cached.sharp)
+        {
+            if cached.pan == self.zoom.pan {
+                return cached.frame.clone();
+            }
+            if !sharp
+                && let Some(frame) = &cached.frame
+                && let Some(vis) = visible
+            {
+                let delta = (self.zoom.pan - cached.pan) * self.scale;
+                let shifted = frame.place + Vector::new(delta.x.round(), delta.y.round());
+                if shifted.x <= vis.x + 0.5
+                    && shifted.y <= vis.y + 0.5
+                    && shifted.x + shifted.width >= vis.x + vis.width - 0.5
+                    && shifted.y + shifted.height >= vis.y + vis.height - 0.5
+                {
+                    return Some(Frame {
+                        handle: frame.handle.clone(),
+                        place: shifted,
+                    });
+                }
+            }
         }
-        let (place, stage) = (self.place(), self.stage * self.scale);
-        let filter = if self.zooming.is_some() {
-            FilterType::Bilinear
+        let frame = if self.is_panning {
+            let expanded = Rectangle::new(
+                Point::new(-PAN_MARGIN, -PAN_MARGIN),
+                Size::new(
+                    stage.width.floor() + PAN_MARGIN * 2.0,
+                    stage.height.floor() + PAN_MARGIN * 2.0,
+                ),
+            );
+            place
+                .intersection(&expanded)
+                .and_then(|shown| cut_out_area(&picture.0, place, shown, FilterType::Bilinear))
         } else {
-            FilterType::CatmullRom
+            let filter = if self.zooming.is_some() {
+                FilterType::Bilinear
+            } else {
+                FilterType::CatmullRom
+            };
+            cut_out(&picture.0, place, place, stage, filter)
         };
-        let frame = cut_out(&picture.0, place, place, stage, filter);
-        *last = Some((key, frame.clone()));
+        *last = Some(CachedFrame {
+            photo,
+            original,
+            zoom_scale: self.zoom.scale,
+            stage: self.stage,
+            scale: self.scale,
+            pan: self.zoom.pan,
+            sharp,
+            frame: frame.clone(),
+        });
         frame
     }
 }
@@ -413,6 +483,15 @@ pub fn cut_out(
 ) -> Option<Frame> {
     let screen = Rectangle::with_size(Size::new(stage.width.floor(), stage.height.floor()));
     let shown = part.intersection(&screen)?;
+    cut_out_area(picture, place, shown, filter)
+}
+
+pub fn cut_out_area(
+    picture: &RgbImage,
+    place: Rectangle,
+    shown: Rectangle,
+    filter: FilterType,
+) -> Option<Frame> {
     let (width, height) = (shown.width as usize, shown.height as usize);
     if width == 0 || height == 0 {
         return None;
@@ -524,6 +603,9 @@ impl Stage<'_> {
             return;
         };
         let distance = drag.last - drag.start;
+        if drag.has_moved && self.viewer.is_zoomed() {
+            shell.publish(Message::PanEnd);
+        }
         if !drag.has_moved {
             let photo =
                 self.viewer.place() * (1.0 / self.scale) + (bounds.position() - Point::ORIGIN);
@@ -649,7 +731,11 @@ impl Widget<Message, Theme, Renderer> for Stage<'_> {
             {
                 self.release(state, bounds, shell);
             }
-            Event::Touch(touch::Event::FingerLost { .. }) => state.drag = None,
+            Event::Touch(touch::Event::FingerLost { .. }) => {
+                if state.drag.take().is_some_and(|drag| drag.has_moved) && self.viewer.is_zoomed() {
+                    shell.publish(Message::PanEnd);
+                }
+            }
             _ => {}
         }
     }
@@ -918,6 +1004,25 @@ mod tests {
         assert_eq!(pixels.len(), 1000 * 800 * 4);
         let again = viewer.frame().unwrap();
         assert_eq!(again.handle.id(), frame.handle.id());
+    }
+
+    #[test]
+    fn panning_reuses_the_cached_frame_until_released() {
+        let mut viewer = viewer(photo(1, 3000, 2000));
+        viewer.loaded(photo(1, 3000, 2000), ThumbSize::Lg, Ok(picture(3000, 2000)));
+        viewer.zoom_to(3.0, Vector::ZERO);
+        viewer.pan_by(Vector::new(20.0, 15.0));
+        let first = viewer.frame().unwrap();
+        viewer.pan_by(Vector::new(15.0, -10.0));
+        let second = viewer.frame().unwrap();
+        assert_eq!(second.handle.id(), first.handle.id());
+        viewer.end_pan();
+        let settled = viewer.frame().unwrap();
+        assert_eq!(
+            settled.place,
+            Rectangle::with_size(Size::new(1000.0, 800.0))
+        );
+        assert_ne!(settled.handle.id(), first.handle.id());
     }
 
     #[test]

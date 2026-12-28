@@ -574,6 +574,19 @@ impl Engine {
                     return;
                 }
 
+                if image.opacity == 1.0
+                    && radians == 0.0
+                    && self.raster_pipeline.copy_scaled(
+                        &image.handle,
+                        image.filter_method,
+                        physical_bounds,
+                        _clip_bounds,
+                        _pixels,
+                    )
+                {
+                    return;
+                }
+
                 let clip_mask =
                     _clip_mask.around(physical_bounds, _clip_bounds);
 

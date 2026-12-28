@@ -3,11 +3,10 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use diascope::thumbs::SQUARE_PIXELS;
 use iced::Task;
 use iced::widget::image::Handle;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -153,7 +152,7 @@ impl VideoPlayer {
         self.resized = None;
         let playback = Arc::new(Playback::new());
         self.playback = Some(Arc::clone(&playback));
-        let (tx, rx) = mpsc::channel(2);
+        let (tx, rx) = mpsc::channel(1);
         let job = Job {
             ffmpeg: "ffmpeg".into(),
             path,
@@ -297,11 +296,36 @@ struct Job {
     is_muted: bool,
 }
 
+fn has_cuda_scale() -> bool {
+    static CUDA_SCALE: OnceLock<bool> = OnceLock::new();
+    *CUDA_SCALE.get_or_init(|| {
+        let list = |option: &str| -> Option<String> {
+            let mut command = Command::new("ffmpeg");
+            command.args(["-loglevel", "error", option]);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut command,
+                diascope::CREATE_NO_WINDOW,
+            );
+            let output = command.stderr(Stdio::null()).output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        list("-hwaccels").is_some_and(|text| text.contains("cuda"))
+            && list("-filters").is_some_and(|text| text.contains("scale_cuda"))
+    })
+}
+
 impl Job {
     fn run(&self, playback: &Playback, tx: &mpsc::Sender<VideoEvent>) -> Option<VideoEvent> {
         let session = playback.session;
         let failed = |message| Some(VideoEvent::Failed(session, message));
-        let Ok(pictures) = playback.spawn(&mut self.pictures(self.start_ms, &[])) else {
+        let mut use_cuda = self.ffmpeg == "ffmpeg" && has_cuda_scale();
+        let mut current_shortcut: &[&str] = &[];
+        let program = self.spawn_pictures(playback, self.start_ms, current_shortcut, use_cuda);
+        let Ok(pictures) = program else {
             return failed("Install ffmpeg to play videos here");
         };
         let mut pictures = pictures?;
@@ -316,6 +340,14 @@ impl Job {
         loop {
             let mut pixels = vec![0; length];
             if pictures.output.as_mut()?.read_exact(&mut pixels).is_err() {
+                if use_cuda && shown == 0 && !playback.is_stopped() {
+                    playback.end(pictures.id);
+                    use_cuda = false;
+                    spawned = Instant::now();
+                    let next = self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda);
+                    pictures = next.ok().flatten()?;
+                    continue;
+                }
                 break;
             }
             if shown == 0 {
@@ -331,13 +363,14 @@ impl Job {
             let due = Duration::from_millis(position_ms - self.start_ms);
             let late = clock.elapsed().saturating_sub(due);
             if late > LATEST
-                && let Some(shortcut) = shortcuts.next()
+                && let Some(shortcut) = shortcuts.next().copied()
             {
+                current_shortcut = shortcut;
                 playback.end(pictures.id);
                 let ahead = clock.elapsed() + startup;
                 first_ms = self.start_ms + ahead.as_millis() as u64;
                 (spawned, shown) = (Instant::now(), 0);
-                let next = playback.spawn(&mut self.pictures(first_ms, shortcut));
+                let next = self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda);
                 pictures = next.ok().flatten()?;
                 continue;
             }
@@ -365,20 +398,63 @@ impl Job {
         Some(VideoEvent::Ended(session))
     }
 
-    fn pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
+    fn spawn_pictures(
+        &self,
+        playback: &Playback,
+        start_ms: u64,
+        shortcut: &[&str],
+        use_cuda: bool,
+    ) -> io::Result<Option<Program>> {
+        let mut command = if use_cuda {
+            self.cuda_pictures(start_ms, shortcut)
+        } else {
+            self.pictures(start_ms, shortcut)
+        };
+        playback.spawn(&mut command)
+    }
+
+    fn cuda_pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
         let (width, height) = self.size;
+        let max_edge = width.max(height);
+        let fill = fill_filter(width, height);
         let mut command = Command::new(&self.ffmpeg);
         command
             .args(["-loglevel", "error"])
+            .args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
             .args(shortcut)
             .args(["-ss", &seconds(start_ms), "-i"])
             .arg(&self.path)
             .args(["-an", "-sn", "-vf"])
             .arg(format!(
-                "fps={FRAMES_PER_SECOND},{SQUARE_PIXELS},\
-                 scale={width}:{height}:force_original_aspect_ratio=decrease,\
-                 pad={width}:{height}:-1:-1"
+                "scale_cuda=w={max_edge}:h={max_edge}:format=nv12:\
+                 force_original_aspect_ratio=decrease,\
+                 hwdownload,format=nv12,fps={FRAMES_PER_SECOND},{fill}"
             ));
+        if !self.plays {
+            command.args(["-frames:v", "1"]);
+        }
+        command
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdout(Stdio::piped());
+        command
+    }
+
+    fn pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
+        let fill = fill_filter(self.size.0, self.size.1);
+        let hwaccel: &[&str] = if self.ffmpeg == "ffmpeg" {
+            &["-hwaccel", "auto"]
+        } else {
+            &[]
+        };
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .args(["-loglevel", "error"])
+            .args(hwaccel)
+            .args(shortcut)
+            .args(["-ss", &seconds(start_ms), "-i"])
+            .arg(&self.path)
+            .args(["-an", "-sn", "-vf"])
+            .arg(format!("fps={FRAMES_PER_SECOND},{fill}"));
         if !self.plays {
             command.args(["-frames:v", "1"]);
         }
@@ -397,6 +473,14 @@ impl Job {
             .stdout(Stdio::null());
         command
     }
+}
+
+fn fill_filter(width: u32, height: u32) -> String {
+    format!(
+        "scale=w='max(1,min({width},trunc({height}*dar+0.5)))':\
+         h='max(1,min({height},trunc({width}/dar+0.5)))':\
+         flags=fast_bilinear,setsar=1,pad={width}:{height}:-1:-1"
+    )
 }
 
 fn seconds(ms: u64) -> String {

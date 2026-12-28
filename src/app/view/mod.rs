@@ -22,7 +22,6 @@ use super::flight::Flying;
 use super::grid::Grid;
 use super::icons::{Icon, symbol};
 use super::theme::{self, Palette};
-use super::viewer::Viewer;
 use super::{App, Load, Message, format};
 
 const COMPACT_WINDOW: f32 = 900.0;
@@ -45,11 +44,7 @@ impl App {
         };
         let flying = self.flight.as_ref().map(|flight| Flying {
             flight,
-            picture: self
-                .viewer
-                .as_ref()
-                .and_then(Viewer::preview)
-                .or(flight.picture.as_ref()),
+            handle: flight.handle.as_ref(),
             tile: self.flying_tile(),
             scale: self.scale,
         });

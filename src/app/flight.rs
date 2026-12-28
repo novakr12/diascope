@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use fast_image_resize::FilterType;
@@ -9,19 +8,19 @@ use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::image::Handle;
 use iced::{Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, mouse, window};
-use image::{RgbImage, buffer::ConvertBuffer};
 
 use super::Message;
 use super::motion::{Motion, between};
-use super::viewer::{Picture, STAGE_COLOR, cut_out};
+use super::viewer::{Picture, STAGE_COLOR};
 
 const FLIGHT_MS: u64 = 220;
+const FLIGHT_MAX_EDGE: u32 = 960;
 const NO_PICTURE: Color = Color::from_rgb8(40, 40, 44);
 
 #[derive(Debug)]
 pub struct Flight {
     pub id: u64,
-    pub picture: Option<Picture>,
+    pub handle: Option<Handle>,
     photo: Rectangle,
     is_closing: bool,
     darkest: f32,
@@ -29,10 +28,10 @@ pub struct Flight {
 }
 
 impl Flight {
-    pub fn opening(id: u64, photo: Rectangle, picture: Option<Picture>) -> Self {
+    pub fn opening(id: u64, photo: Rectangle, handle: Option<Handle>) -> Self {
         Self {
             id,
-            picture,
+            handle,
             photo,
             is_closing: false,
             darkest: 1.0,
@@ -40,11 +39,11 @@ impl Flight {
         }
     }
 
-    pub fn closing(id: u64, photo: Rectangle, picture: Option<Picture>, darkest: f32) -> Self {
+    pub fn closing(id: u64, photo: Rectangle, handle: Option<Handle>, darkest: f32) -> Self {
         Self {
             is_closing: true,
             darkest,
-            ..Self::opening(id, photo, picture)
+            ..Self::opening(id, photo, handle)
         }
     }
 
@@ -79,24 +78,35 @@ impl Flight {
     }
 }
 
-pub fn picture_of(handle: &Handle) -> Option<Picture> {
-    let Handle::Rgba {
-        width,
-        height,
-        pixels,
-        ..
-    } = handle
-    else {
-        return None;
+pub fn handle_of(picture: &Picture) -> Handle {
+    let (width, height) = picture.0.dimensions();
+    let resized = if width.max(height) > FLIGHT_MAX_EDGE {
+        let share = FLIGHT_MAX_EDGE as f32 / width.max(height) as f32;
+        let target = (
+            ((width as f32 * share).round() as u32).max(1),
+            ((height as f32 * share).round() as u32).max(1),
+        );
+        super::thumbnails::resized(
+            &picture.0,
+            target,
+            fast_image_resize::ResizeOptions::new(),
+            FilterType::Bilinear,
+        )
+        .ok()
+    } else {
+        None
     };
-    let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(*width, *height, &pixels[..])?;
-    let image: RgbImage = image.convert();
-    Some(Picture(Arc::new(image)))
+    let image = resized.as_ref().unwrap_or(&picture.0);
+    let mut pixels = Vec::with_capacity((image.width() * image.height() * 4) as usize);
+    for &[r, g, b] in image.as_raw().as_chunks::<3>().0 {
+        pixels.extend_from_slice(&[r, g, b, 255]);
+    }
+    Handle::from_rgba(image.width(), image.height(), pixels)
 }
 
 pub struct Flying<'a> {
     pub flight: &'a Flight,
-    pub picture: Option<&'a Picture>,
+    pub handle: Option<&'a Handle>,
     pub tile: Option<Rectangle>,
     pub scale: f32,
 }
@@ -157,6 +167,7 @@ impl Widget<Message, Theme, Renderer> for Flying<'_> {
             width: place.width.round().max(1.0),
             height: place.height.round().max(1.0),
         };
+        let place_logical = place * (1.0 / self.scale);
         let fill = |renderer: &mut Renderer, bounds, color| {
             let quad = Quad {
                 bounds,
@@ -167,23 +178,28 @@ impl Widget<Message, Theme, Renderer> for Flying<'_> {
         renderer.with_layer(bounds, |renderer| {
             let shade = STAGE_COLOR.scale_alpha(self.flight.darkness());
             fill(renderer, bounds, shade);
-            let Some(Picture(picture)) = self.picture else {
-                fill(renderer, place * (1.0 / self.scale), NO_PICTURE);
-                return;
-            };
-            let window = bounds.size() * self.scale;
-            let whole = covering(picture, place);
-            if let Some(frame) = cut_out(picture, whole, place, window, FilterType::Bilinear) {
-                let place = frame.place * (1.0 / self.scale);
-                renderer.draw_image(Image::new(frame.handle), place, bounds);
+            match self.handle {
+                Some(handle @ Handle::Rgba { width, height, .. }) if *width > 0 && *height > 0 => {
+                    let whole = covering(Size::new(*width as f32, *height as f32), place_logical);
+                    if let Some(clip) = place_logical.intersection(&bounds) {
+                        let image = Image {
+                            filter_method: iced::advanced::image::FilterMethod::Linear,
+                            snap: true,
+                            ..Image::new(handle.clone())
+                        };
+                        renderer.with_layer(clip, |renderer| {
+                            renderer.draw_image(image, whole, clip);
+                        });
+                    }
+                }
+                _ => fill(renderer, place_logical, NO_PICTURE),
             }
         });
     }
 }
 
-fn covering(picture: &RgbImage, place: Rectangle) -> Rectangle {
-    let size = Size::new(picture.width() as f32, picture.height() as f32);
-    let size = size * (place.width / size.width).max(place.height / size.height);
+fn covering(picture: Size, place: Rectangle) -> Rectangle {
+    let size = picture * (place.width / picture.width).max(place.height / picture.height);
     Rectangle {
         x: place.center_x() - size.width / 2.0,
         y: place.center_y() - size.height / 2.0,
@@ -239,15 +255,20 @@ mod tests {
 
     #[test]
     fn the_picture_fills_every_place_on_its_way() {
-        let picture = RgbImage::from_pixel(640, 427, image::Rgb([9, 9, 9]));
-        let window = Size::new(500.0, 400.0);
+        let picture = Size::new(640.0, 427.0);
         for step in 0..200 {
             let side = |least: f32| (least + step as f32 * 3.7).round();
             let place = Rectangle::new(Point::new(-20.0, 30.0), Size::new(side(7.0), side(5.0)));
-            let whole = covering(&picture, place);
-            let frame = cut_out(&picture, whole, place, window, FilterType::Bilinear);
-            let shown = place.intersection(&Rectangle::with_size(window));
-            assert_eq!(frame.map(|frame| frame.place), shown, "{place:?}");
+            let whole = covering(picture, place);
+            assert!(
+                whole.width >= place.width - 0.01 && whole.height >= place.height - 0.01,
+                "{place:?} {whole:?}"
+            );
+            assert!(
+                (whole.center_x() - place.center_x()).abs() <= 0.01
+                    && (whole.center_y() - place.center_y()).abs() <= 0.01,
+                "{place:?} {whole:?}"
+            );
         }
     }
 }

@@ -104,6 +104,7 @@ pub enum Message {
     StepZoom(f32),
     ToggleZoom(Vector),
     PanBy(Vector),
+    PanEnd,
     ToggleDetails,
     Described(u64, Option<Box<MediaItem>>),
     PictureLoaded(TimelineItem, ThumbSize, Result<Picture, String>),
@@ -510,7 +511,18 @@ impl App {
                 viewer.zoom_to(viewer.zoom.scale * factor, at);
             }),
             Message::ToggleZoom(at) => self.zoom(|viewer| viewer.toggle_zoom(at)),
-            Message::PanBy(distance) => self.zoom(|viewer| viewer.pan_by(distance)),
+            Message::PanBy(distance) => {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.pan_by(distance);
+                }
+                Task::none()
+            }
+            Message::PanEnd => {
+                if let Some(viewer) = &mut self.viewer {
+                    viewer.end_pan();
+                }
+                Task::none()
+            }
             Message::ToggleDetails => {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.has_details = !viewer.has_details;
@@ -818,8 +830,10 @@ impl App {
             self.scale,
         );
         let photo = viewer.place_on_page() + bar;
-        let thumbnail = self.thumbnails.get(item.id);
-        let thumbnail = thumbnail.and_then(|thumbnail| flight::picture_of(&thumbnail.handle));
+        let thumbnail = self
+            .thumbnails
+            .get(item.id)
+            .map(|thumbnail| thumbnail.handle.clone());
         self.flight = self
             .tile_place(item.id)
             .map(|_| Flight::opening(item.id, photo, thumbnail));
@@ -892,15 +906,15 @@ impl App {
                 (viewer.place_on_page() + bar, 1.0)
             }
         };
-        let picture = viewer
+        let handle = viewer
             .preview()
-            .cloned()
-            .or_else(|| self.flight.take()?.picture)
-            .or_else(|| flight::picture_of(&self.thumbnails.get(viewer.item.id)?.handle));
+            .map(flight::handle_of)
+            .or_else(|| self.flight.take()?.handle)
+            .or_else(|| Some(self.thumbnails.get(viewer.item.id)?.handle.clone()));
         let select = self.select(viewer.index);
         self.flight = self
             .tile_place(viewer.item.id)
-            .map(|_| Flight::closing(viewer.item.id, photo, picture, darkness));
+            .map(|_| Flight::closing(viewer.item.id, photo, handle, darkness));
         select
     }
 

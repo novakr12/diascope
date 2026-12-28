@@ -58,18 +58,22 @@ impl Photo {
     }
 
     fn open_heif(path: PathBuf, size: ThumbSize) -> Result<Self, String> {
-        let found = imagesize::size(&path).map_err(|err| cannot_decode(&path, err))?;
-        let edge = |edge: usize| u32::try_from(edge).unwrap_or(u32::MAX);
-        let (width, height) = (edge(found.width), edge(found.height));
-        let cost = pixels(width, height).saturating_mul(HEIF_BYTES_PER_PIXEL);
-        if cost > MAX_DECODE_BYTES || pixels(width, height) > MAX_PIXELS {
-            let reason = format!("{width}x{height} is too large");
-            return Err(cannot_decode(&path, reason));
-        }
+        let (target, cost) = match super::heif::dimensions(&path) {
+            Some((width, height)) => {
+                let cost = pixels(width, height).saturating_mul(HEIF_BYTES_PER_PIXEL);
+                if cost > MAX_DECODE_BYTES || pixels(width, height) > MAX_PIXELS {
+                    let reason = format!("{width}x{height} is too large");
+                    return Err(cannot_decode(&path, reason));
+                }
+                (fit((width, height), size), cost)
+            }
+            // The size is unknown; let the decoder run and check its output.
+            None => ((0, 0), 32 << 20),
+        };
         Ok(Self {
             path,
             size,
-            target: fit((width, height), size),
+            target,
             scaled: false,
             heif: true,
             cost,
@@ -120,12 +124,26 @@ impl Photo {
                 .decode()
                 .map_err(|err| cannot_decode(&self.path, err))?
         };
+        let target = if self.heif {
+            // The decoder may rotate or crop the photo with `irot` or `clap`,
+            // so its real size decides the target even when the header gave
+            // dimensions.
+            let (width, height) = (image.width(), image.height());
+            if pixels(width, height) > MAX_PIXELS {
+                let reason = format!("{width}x{height} is too large");
+                return Err(cannot_decode(&self.path, reason));
+            }
+            fit((width, height), self.size)
+        } else {
+            self.target
+        };
         let resized = match image {
             DynamicImage::ImageLuma8(gray) => {
-                resize::<U8, _>(gray, self.target, self.size).map(DynamicImage::from)
+                resize::<U8, _>(gray, target, self.size).map(DynamicImage::from)
             }
-            image => resize::<U8x3, _>(flatten_to_rgb(image), self.target, self.size)
-                .map(DynamicImage::from),
+            image => {
+                resize::<U8x3, _>(flatten_to_rgb(image), target, self.size).map(DynamicImage::from)
+            }
         };
         let mut image =
             resized.map_err(|err| format!("cannot resize {}: {err}", self.path.display()))?;

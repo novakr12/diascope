@@ -21,6 +21,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::db::{MediaItem, MediaKind};
 use crate::scanner::lock_unpoisoned;
+pub(crate) use heif::dimensions as heif_dimensions;
 use photo::Photo;
 pub(crate) use photo::is_heif;
 pub use video::SQUARE_PIXELS;

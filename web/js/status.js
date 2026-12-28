@@ -24,6 +24,7 @@ export async function loadStatus() {
   }
   state.version = data.version;
   state.root = data.root;
+  state.shared = Boolean(data.shared);
   if (!data.shared) offerPhoneApp();
   applyScan(data);
 }
@@ -48,6 +49,7 @@ function renderStatus() {
   versionPill.hidden = !state.version;
   rescanButton.dataset.busy = String(state.scanning);
   rescanButton.disabled = state.scanning;
+  rescanButton.hidden = Boolean(state.shared);
   rescanButton.setAttribute('aria-busy', String(state.scanning));
   rescanLabel.textContent = state.scanning ? 'Scanning…' : 'Rescan';
   scanProgress.hidden = !state.scanning;
@@ -86,7 +88,7 @@ function describeEmptyGrid() {
   return {
     title: 'No media yet',
     text: 'Point Diascope at a folder of photos and videos, then rescan.',
-    action: 'Rescan library'
+    action: state.shared ? '' : 'Rescan library'
   };
 }
 

@@ -6,6 +6,9 @@ use crate::support::{Fixture, PHOTO_REL};
 /// The session key the shared listener is started with in these tests.
 const SHARE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+/// Builds a router over a given state, with no listener involved.
+type Build = fn(AppState) -> axum::Router;
+
 fn shared_router(state: AppState) -> axum::Router {
     build_shared_router(state, SHARE_TOKEN.to_owned())
 }
@@ -13,7 +16,10 @@ fn shared_router(state: AppState) -> axum::Router {
 #[tokio::test]
 async fn no_page_can_change_anything() {
     let photo = media_id(PHOTO_REL);
-    for build in [build_router, shared_router] {
+    // The shared listener refuses every write outright; the local one simply
+    // has no route that takes one.
+    let builds: [(Build, &[u16]); 2] = [(build_router, &[404, 405]), (shared_router, &[403])];
+    for (build, refused) in builds {
         let fixture = Fixture::start_with(build).await;
         for path in [
             "/".to_owned(),
@@ -31,7 +37,7 @@ async fn no_page_can_change_anything() {
                 let headers = [("Content-Length", "0"), ("X-Diascope-Token", SHARE_TOKEN)];
                 let answer = fixture.send(method, &path, &headers).await;
                 let status = answer.status;
-                assert!(matches!(status, 404 | 405), "{method} {path}: {status}");
+                assert!(refused.contains(&status), "{method} {path}: {status}");
             }
         }
     }
@@ -60,6 +66,11 @@ async fn the_status_tells_nothing_but_what_the_page_shows() {
         "version",
     ];
     assert_eq!(names, expected);
+    let root = status["root"].as_str().expect("root");
+    assert!(
+        !root.contains(['/', '\\']),
+        "only the folder name is shared: {root}"
+    );
 }
 
 #[tokio::test]
@@ -128,7 +139,10 @@ async fn other_web_sites_cannot_start_a_scan() {
         ("X-Diascope-Token", SHARE_TOKEN),
     ];
     let answer = fixture.send("POST", "/api/rescan", &headers).await;
-    assert_eq!(answer.status, 200, "the page itself");
+    assert_eq!(
+        answer.status, 403,
+        "the page itself: the share is read-only"
+    );
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use tokio_util::io::ReaderStream;
 use super::error::{ApiError, run_blocking};
 use super::http_cache::{is_current, not_modified};
 use super::state::AppState;
-use crate::thumbs::safe_resolve_original;
+use crate::thumbs::safe_resolve_from_canonical;
 
 /// Chunk size used when streaming original files.
 const STREAM_CHUNK: usize = 256 * 1024;
@@ -30,7 +30,8 @@ pub(super) async fn original(
     let library = state.library();
     let item = library.item(id).await?;
     let path =
-        run_blocking(move || safe_resolve_original(&library.root_dir, &item.rel_path)).await?;
+        run_blocking(move || safe_resolve_from_canonical(&library.canonical_root, &item.rel_path))
+            .await?;
 
     let mut file = File::open(&path)
         .await

@@ -80,7 +80,7 @@ fn run_desktop(_runtime: &Runtime, _config: Config) -> Result<(), String> {
 fn return_memory_after_bursts() {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 * 1024 * 1024);
     }
 }
 

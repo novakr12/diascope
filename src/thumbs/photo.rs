@@ -21,6 +21,11 @@ const MAX_DECODE_BYTES: u64 = 2 << 30;
 const MAX_PIXELS: u64 = 500_000_000;
 const HEIF_TIMEOUT: Duration = Duration::from_secs(30);
 const HEIF_BYTES_PER_PIXEL: u64 = 6;
+/// Cost of an HEIC grid thumbnail: `heif-thumbnailer` copies the thumbnail
+/// embedded in the file, so a 200MP photo costs about as much as a small JPEG
+/// instead of the 1.1 GiB of a full decode. It is also charged for an HEIC
+/// whose size the headers do not give, where the decoder has to be trusted.
+const HEIF_THUMB_BYTES: u64 = 32 << 20;
 
 pub(super) struct Photo {
     path: PathBuf,
@@ -61,15 +66,27 @@ impl Photo {
     fn open_heif(path: PathBuf, size: ThumbSize) -> Result<Self, String> {
         let (target, cost) = match super::heif::dimensions(&path) {
             Some((width, height)) => {
-                let cost = pixels(width, height).saturating_mul(HEIF_BYTES_PER_PIXEL);
-                if cost > MAX_DECODE_BYTES || pixels(width, height) > MAX_PIXELS {
+                let area = pixels(width, height);
+                if area > MAX_PIXELS {
                     let reason = format!("{width}x{height} is too large");
                     return Err(cannot_decode(&path, reason));
                 }
+                let cost = if matches!(size, ThumbSize::Sm) && super::heif::has_thumbnailer() {
+                    // The embedded thumbnail is copied out of the file, so four
+                    // 200MP grid tiles can be made at once.
+                    HEIF_THUMB_BYTES
+                } else {
+                    let cost = area.saturating_mul(HEIF_BYTES_PER_PIXEL);
+                    if cost > MAX_DECODE_BYTES {
+                        let reason = format!("{width}x{height} is too large");
+                        return Err(cannot_decode(&path, reason));
+                    }
+                    cost
+                };
                 (fit((width, height), size), cost)
             }
             // The size is unknown; let the decoder run and check its output.
-            None => ((0, 0), 32 << 20),
+            None => ((0, 0), HEIF_THUMB_BYTES),
         };
         Ok(Self {
             path,
@@ -117,7 +134,7 @@ impl Photo {
 
     pub fn upright(&self, orientation: u16, cancel: &AtomicBool) -> Result<DynamicImage, String> {
         let image = if self.heif {
-            super::heif::decode(&self.path, HEIF_TIMEOUT, cancel)?
+            super::heif::decode(&self.path, self.size, HEIF_TIMEOUT, cancel)?
         } else if self.scaled {
             self.decode_scaled()?
         } else {

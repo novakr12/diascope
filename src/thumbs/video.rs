@@ -1,6 +1,7 @@
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -11,14 +12,211 @@ pub const SQUARE_PIXELS: &str = "scale=iw*sar:ih,setsar=1";
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The VA-API render node every recent Linux GPU driver publishes.
+const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+
+/// How a video frame should be decoded and scaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoHwAccel {
+    /// NVDEC decode with `scale_cuda` on the GPU.
+    Cuda,
+    /// VA-API decode with `scale_vaapi` on the GPU.
+    Vaapi,
+    /// Plain software decoding.
+    None,
+}
+
+/// What this `ffmpeg` and this machine can do, probed once per process.
+#[derive(Debug, Clone, Copy)]
+struct HwSupport {
+    cuda: bool,
+    vaapi: bool,
+}
+
+/// Set when a GPU attempt failed to initialise its device, so no later clip
+/// pays for the same doomed process.
+static CUDA_FAILED: AtomicBool = AtomicBool::new(false);
+static VAAPI_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Probe `ffmpeg -hwaccels` and `ffmpeg -filters` once.
+///
+/// An 8K clip is worth the GPU, but only when the build carries the matching
+/// scaler *and* the machine really has the device: AMD, Intel and headless
+/// boxes must never spawn a CUDA process that can only fail.
+fn hw_support() -> HwSupport {
+    static SUPPORT: OnceLock<HwSupport> = OnceLock::new();
+    *SUPPORT.get_or_init(|| {
+        let list = |option: &str| -> Option<String> {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-loglevel", "error", option]);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut cmd,
+                crate::CREATE_NO_WINDOW,
+            );
+            let output = cmd.stderr(Stdio::null()).output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let has = |listing: &Option<String>, needle: &str| {
+            listing.as_deref().is_some_and(|text| text.contains(needle))
+        };
+        let hwaccels = list("-hwaccels");
+        let filters = list("-filters");
+
+        #[cfg(target_os = "linux")]
+        let cuda = Path::new("/dev/nvidiactl").exists()
+            && has(&hwaccels, "cuda")
+            && has(&filters, "scale_cuda");
+        #[cfg(not(target_os = "linux"))]
+        let cuda = has(&hwaccels, "cuda") && has(&filters, "scale_cuda");
+
+        #[cfg(target_os = "linux")]
+        let vaapi = Path::new(VAAPI_DEVICE).exists()
+            && has(&hwaccels, "vaapi")
+            && has(&filters, "scale_vaapi");
+        #[cfg(not(target_os = "linux"))]
+        let vaapi = false;
+
+        HwSupport { cuda, vaapi }
+    })
+}
+
+/// The hardware-acceleration path to use for the next video thumbnail.
+pub fn video_hw_accel() -> VideoHwAccel {
+    let support = hw_support();
+    if support.cuda && !CUDA_FAILED.load(Ordering::Relaxed) {
+        return VideoHwAccel::Cuda;
+    }
+    if support.vaapi && !VAAPI_FAILED.load(Ordering::Relaxed) {
+        return VideoHwAccel::Vaapi;
+    }
+    VideoHwAccel::None
+}
+
+/// Latch a hardware path off for the rest of the process.
+pub fn mark_hw_accel_failed(accel: VideoHwAccel) {
+    match accel {
+        VideoHwAccel::Cuda => CUDA_FAILED.store(true, Ordering::Relaxed),
+        VideoHwAccel::Vaapi => VAAPI_FAILED.store(true, Ordering::Relaxed),
+        VideoHwAccel::None => {}
+    }
+}
+
+/// Whether a failed run never got as far as decoding, so the GPU path is
+/// broken here rather than merely unable to read this clip.
+fn is_device_init_failure(stderr: &str, accel: VideoHwAccel) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    let hints: &[&str] = match accel {
+        VideoHwAccel::Cuda => &[
+            "cuda",
+            "libcuda",
+            "cannot load",
+            "no device",
+            "failed setup",
+        ],
+        VideoHwAccel::Vaapi => &["vaapi", "cannot load", "no device", "failed setup"],
+        VideoHwAccel::None => return false,
+    };
+    hints.iter().any(|hint| stderr.contains(hint))
+}
+
+/// Decode one frame on the GPU and download the scaled thumbnail.
+///
+/// `Ok(None)` means the GPU path did not produce a frame; the caller's
+/// software loop takes over from there.
+fn gpu_frame(
+    source: &Path,
+    size: ThumbSize,
+    cancel: &AtomicBool,
+    accel: VideoHwAccel,
+) -> io::Result<Option<Vec<u8>>> {
+    let (hwaccel, scaler) = match accel {
+        VideoHwAccel::Cuda => ("cuda", "scale_cuda"),
+        VideoHwAccel::Vaapi => ("vaapi", "scale_vaapi"),
+        VideoHwAccel::None => return Ok(None),
+    };
+    let edge = size.max_edge();
+    let turn = match crate::scanner::video_rotation(source) {
+        90 => "transpose=1,",
+        180 => "hflip,vflip,",
+        270 => "transpose=2,",
+        _ => "",
+    };
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-loglevel", "error", "-y"]);
+    if accel == VideoHwAccel::Vaapi {
+        cmd.args(["-vaapi_device", VAAPI_DEVICE]);
+    }
+    cmd.args([
+        "-noautorotate",
+        "-hwaccel",
+        hwaccel,
+        "-hwaccel_output_format",
+        hwaccel,
+        "-skip_frame",
+        "nokey",
+        "-ss",
+        "1",
+        "-i",
+    ])
+    .arg(source)
+    .args(["-frames:v", "1", "-vf"])
+    .arg(format!(
+        "{scaler}=w='min(iw,{edge})':h='min(ih,{edge})':format=nv12:force_original_aspect_ratio=decrease,hwdownload,format=nv12,{turn}{SQUARE_PIXELS},scale=w='min({edge},iw)':h='min({edge},ih)':flags=fast_bilinear:force_original_aspect_ratio=decrease"
+    ))
+    .args([
+        "-q:v",
+        "4",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]);
+
+    match run_command_cancellable(cmd, FFMPEG_TIMEOUT, cancel) {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            Ok(Some(output.stdout))
+        }
+        // The caller asked us to stop; do not start another encode.
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Err(err),
+        // No usable GPU device, a clip with no keyframe in its first second, a
+        // codec the GPU will not decode: the universal path below produces the
+        // thumbnail anyway.
+        Ok(output) => {
+            if is_device_init_failure(&String::from_utf8_lossy(&output.stderr), accel) {
+                mark_hw_accel_failed(accel);
+            }
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 pub(super) fn frame(
     source: &Path,
     size: ThumbSize,
     cancel: &AtomicBool,
 ) -> io::Result<Option<Vec<u8>>> {
     let edge = size.max_edge();
+
+    // 4K and 8K clips are the ones that hurt: scaling on the CPU pulls the whole
+    // frame back to system memory first, while `scale_cuda` and `scale_vaapi`
+    // resize the decoded NV12 surface on the GPU and download only the
+    // thumbnail. `-noautorotate` keeps the rotation for the software tail of
+    // the filter chain, which is where the display matrix is honoured.
+    if !cancel.load(Ordering::Relaxed)
+        && let Some(frame) = gpu_frame(source, size, cancel, video_hw_accel())?
+    {
+        return Ok(Some(frame));
+    }
+
     // Clips shorter than one second produce no frame at `-ss 1`, so retry at 0.
-    for seek in ["1", "0"] {
+    for (seek, keyframe_only) in [("1", true), ("0", false)] {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -32,7 +230,7 @@ pub(super) fn frame(
             "-hwaccel",
             "auto",
         ]);
-        if seek == "1" {
+        if keyframe_only {
             // Decode the keyframe before `seek` and nothing else: without this
             // an 8K clip decodes every frame up to the seek target, which is
             // most of the work of making a thumbnail.

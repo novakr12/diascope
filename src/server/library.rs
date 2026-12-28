@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +16,8 @@ use crate::thumbs::ThumbCache;
 pub struct ActiveLibrary {
     /// Library root as configured; originals are resolved against it.
     pub root_dir: PathBuf,
+    /// The same root, canonicalized once so ranged requests need no syscall.
+    pub canonical_root: PathBuf,
     pub db: Db,
     pub thumbs: Arc<ThumbCache>,
     pub scanner: Scanner,
@@ -32,6 +34,7 @@ impl ActiveLibrary {
         Ok(Self {
             scanner: Scanner::new(db.clone(), root_dir.clone()),
             thumbs: Arc::new(ThumbCache::new(thumbs_dir)),
+            canonical_root: std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone()),
             root_dir,
             db,
         })
@@ -40,6 +43,15 @@ impl ActiveLibrary {
     /// Library root rendered for the status endpoint and the startup banner.
     pub(super) fn root_display(&self) -> String {
         self.root_dir.display().to_string()
+    }
+
+    /// Just the folder name, for pages on other devices: the host's full
+    /// filesystem path is none of their business.
+    pub(super) fn root_name(&self) -> String {
+        self.root_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Library".to_owned())
     }
 
     /// Load one indexed item, mapping "missing" onto a `404`.
@@ -94,17 +106,19 @@ impl ActiveLibrary {
     }
 }
 
+/// Drop every cached thumbnail the index no longer asks for.
+///
+/// A damaged index yields no fingerprints at all, and then nothing is deleted:
+/// losing thumbnails is worse than keeping a few stale ones.
 pub(super) fn prune_thumbs(db: &Db, thumbs: &ThumbCache) {
-    let cached = thumbs.cached_ids();
     let Ok(known) = db.existing_fingerprints() else {
         return;
     };
-    let indexed: HashSet<String> = known.keys().map(|rel_path| media_id(rel_path)).collect();
-    let orphans: Vec<String> = cached
+    let live: HashMap<String, i64> = known
         .into_iter()
-        .filter(|id| !indexed.contains(id))
+        .map(|(rel_path, (_, mtime_ns))| (media_id(&rel_path), mtime_ns))
         .collect();
-    thumbs.remove_for_ids(&orphans);
+    thumbs.prune(&live);
 }
 
 #[cfg(test)]

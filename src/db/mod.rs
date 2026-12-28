@@ -57,6 +57,7 @@ CREATE INDEX IF NOT EXISTS media_by_folder
 ";
 
 const WALL_CLOCK_DATES: i64 = 1;
+const HEIF_ORIENTATION: i64 = 2;
 
 /// Kind of a media file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,12 +205,7 @@ impl Db {
     ///
     /// Used by the scanner to skip unchanged files without touching them.
     pub fn existing_fingerprints(&self) -> Result<Fingerprints, String> {
-        self.fingerprints(
-            "SELECT rel_path, size_bytes, mtime_ns FROM media \
-             WHERE NOT (kind = 'photo' AND (width = 0 OR height = 0) \
-             AND (lower(filename) LIKE '%.heic' OR lower(filename) LIKE '%.heif' OR lower(filename) LIKE '%.avif'))",
-            [],
-        )
+        self.fingerprints("SELECT rel_path, size_bytes, mtime_ns FROM media", [])
     }
 
     pub fn fingerprints_under(&self, rel_path: &str) -> Result<Fingerprints, String> {
@@ -354,6 +350,15 @@ fn let_next_scan_correct_the_dates(conn: &mut Connection) -> rusqlite::Result<()
     if version < WALL_CLOCK_DATES {
         tx.execute("UPDATE media SET size_bytes = size_bytes + 1", [])?;
         tx.pragma_update(None, "user_version", WALL_CLOCK_DATES)?;
+    }
+    if version < HEIF_ORIENTATION {
+        tx.execute(
+            "UPDATE media SET size_bytes = size_bytes + 1 \
+             WHERE kind = 'photo' AND (lower(filename) LIKE '%.heic' \
+             OR lower(filename) LIKE '%.heif' OR lower(filename) LIKE '%.avif')",
+            [],
+        )?;
+        tx.pragma_update(None, "user_version", HEIF_ORIENTATION)?;
     }
     tx.commit()
 }

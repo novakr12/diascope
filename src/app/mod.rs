@@ -45,7 +45,7 @@ use theme::Palette;
 use thumbnails::{Request, Thumbnails};
 use timeline::Timeline;
 use video::{VideoEvent, VideoPlayer};
-use viewer::{Picture, Viewer, ZOOM_STEP};
+use viewer::{Picture, PreviewCache, Viewer, ZOOM_STEP};
 
 #[cfg(target_os = "linux")]
 const APP_ID: &str = "io.github.novakr12.Diascope";
@@ -186,6 +186,7 @@ pub struct App {
     thumbnails: Thumbnails,
     selected: Option<usize>,
     viewer: Option<Viewer>,
+    preview_cache: PreviewCache,
     video: Option<VideoPlayer>,
     flight: Option<Flight>,
 
@@ -241,6 +242,7 @@ impl App {
             thumbnails: Thumbnails::default(),
             selected: None,
             viewer: None,
+            preview_cache: PreviewCache::default(),
             video: None,
             flight: None,
             sidebar: None,
@@ -481,7 +483,8 @@ impl App {
                 if let Some(viewer) = &mut self.viewer {
                     viewer.resize(size, self.scale);
                 }
-                self.load_pictures()
+                let video = self.with_video(|video, v_size| video.resize_paused(v_size));
+                Task::batch([self.load_pictures(), video])
             }
             Message::Frame(now) => {
                 if let Some(viewer) = &mut self.viewer {
@@ -544,7 +547,10 @@ impl App {
                     match safe_resolve_original(&self.library.root_dir, &media.rel_path) {
                         Ok(path) => {
                             video.set_source(path);
-                            return video.find_length().map(Message::VideoLength);
+                            return Task::batch([
+                                video.find_length().map(Message::VideoLength),
+                                video.take_pending_play().map(Message::VideoEvent),
+                            ]);
                         }
                         Err(err) => video.error = Some(err),
                     }
@@ -571,10 +577,18 @@ impl App {
             }),
             Message::VideoSeek => self.with_video(VideoPlayer::end_scrub),
             Message::VideoMute => self.with_video(VideoPlayer::toggle_mute),
-            Message::VideoEvent(event) => self.with_video(|video, size| {
-                video.handle_event(event);
-                video.fit_to(size)
-            }),
+            Message::VideoEvent(event) => {
+                let notify = matches!(event, VideoEvent::SoundUnavailable(_));
+                let shown = self.with_video(|video, size| {
+                    video.handle_event(event);
+                    video.fit_to(size)
+                });
+                if notify {
+                    Task::batch([self.notify("Install ffplay for video sound"), shown])
+                } else {
+                    shown
+                }
+            }
             Message::OpenWithSystem => {
                 if let Some(video) = &mut self.video {
                     video.stop();
@@ -777,6 +791,7 @@ impl App {
         self.is_refreshing = false;
         self.selected = None;
         self.viewer = None;
+        self.preview_cache.clear();
         self.reset_video(None);
         self.flight = None;
         self.scroll = 0.0;
@@ -830,7 +845,12 @@ impl App {
         };
         self.share.is_open = false;
         self.thumbnails.cancel_loading();
-        let mut viewer = Viewer::new(index, item, self.scale);
+        let mut viewer = Viewer::with_previews(
+            index,
+            item,
+            self.scale,
+            std::mem::take(&mut self.preview_cache),
+        );
         let bar = Vector::new(0.0, view::PHOTO_BAR);
         viewer.resize(
             Size::new(self.size.width, self.size.height - bar.y),
@@ -905,6 +925,7 @@ impl App {
         let Some(viewer) = self.viewer.take() else {
             return Task::none();
         };
+        let video_frame = self.video.as_ref().and_then(|video| video.frame.clone());
         self.reset_video(None);
         let (photo, darkness) = match (&self.flight, self.flying_tile()) {
             (Some(flight), Some(tile)) => (flight.place(tile), flight.darkness()),
@@ -913,15 +934,15 @@ impl App {
                 (viewer.place_on_page() + bar, 1.0)
             }
         };
-        let handle = viewer
-            .preview()
-            .map(flight::handle_of)
+        let handle = video_frame
+            .or_else(|| viewer.preview().map(flight::handle_of))
             .or_else(|| self.flight.take()?.handle)
             .or_else(|| Some(self.thumbnails.get(viewer.item.id)?.handle.clone()));
         let select = self.select(viewer.index);
         self.flight = self
             .tile_place(viewer.item.id)
             .map(|_| Flight::closing(viewer.item.id, photo, handle, darkness));
+        self.preview_cache = viewer.into_previews();
         Task::batch([select, self.load_thumbnails()])
     }
 
@@ -930,10 +951,12 @@ impl App {
             return Task::none();
         };
         let Some(index) = self.timeline.position(viewer.item.id) else {
-            self.viewer = None;
+            if let Some(viewer) = self.viewer.take() {
+                self.preview_cache = viewer.into_previews();
+            }
             self.reset_video(None);
             self.flight = None;
-            return Task::none();
+            return self.load_thumbnails();
         };
         let item = self.timeline.items[index];
         if item == viewer.item {
@@ -948,9 +971,13 @@ impl App {
             return Task::none();
         };
         let item_at = |index: Option<usize>| self.timeline.items.get(index?).copied();
-        let next = item_at(viewer.index.checked_add(1));
-        let previous = item_at(viewer.index.checked_sub(1));
-        let wanted = viewer.wanted([next, previous]);
+        let neighbours = [
+            item_at(viewer.index.checked_add(1)),
+            item_at(viewer.index.checked_sub(1)),
+            item_at(viewer.index.checked_add(2)),
+            item_at(viewer.index.checked_sub(2)),
+        ];
+        let wanted = viewer.wanted(neighbours);
         Task::batch(wanted.into_iter().map(|(item, size)| {
             let library = self.library.clone();
             let work = async move { thumbnails::load_picture(&library, item, size).await };

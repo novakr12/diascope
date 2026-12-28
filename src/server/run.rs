@@ -8,14 +8,23 @@ use super::{bind_with_fallback, build_router};
 use crate::config::{Config, update_settings};
 use crate::share::detect_share_urls;
 
-pub async fn serve(config: Config) -> Result<(), String> {
-    let state = AppState::open(&config)?;
+pub async fn serve(mut config: Config) -> Result<(), String> {
     let (listener, port) =
         bind_with_fallback(&config.host, config.port, !config.explicit_port).await?;
     let local = listener
         .local_addr()
         .map_err(|err| format!("cannot read local address: {err}"))?;
     let url = format!("http://{local}");
+
+    // The share listener takes the whole machine, so it cannot sit on the port
+    // the local one already holds. Move it one up instead of colliding.
+    if config.share_lan && config.share_port != 0 && config.share_port == port {
+        let next = if port == u16::MAX { 1 } else { port + 1 };
+        println!("diascope: port {port} is the local one, sharing on {next} instead");
+        config.share_port = next;
+    }
+
+    let state = AppState::open(&config)?;
 
     println!("diascope: library {}", state.library().root_display());
     println!("diascope: cache {}", config.cache_dir.display());
@@ -94,10 +103,12 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            // Without `SIGTERM` the process must keep running, not shut down.
+            Err(_) => std::future::pending::<()>().await,
         }
     };
     #[cfg(not(unix))]

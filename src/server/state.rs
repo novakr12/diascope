@@ -46,8 +46,11 @@ impl AppState {
     ///
     /// Must be called from inside a Tokio runtime.
     pub fn new(root_dir: impl Into<PathBuf>, scanner: Scanner, thumbs: Arc<ThumbCache>) -> Self {
+        let root_dir = root_dir.into();
+        let canonical_root = std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
         Self::with_library(ActiveLibrary {
-            root_dir: root_dir.into(),
+            root_dir,
+            canonical_root,
             db: scanner.db().clone(),
             thumbs,
             scanner,

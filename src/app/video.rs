@@ -3,15 +3,17 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use diascope::thumbs::{VideoHwAccel, mark_hw_accel_failed, video_hw_accel};
 use iced::Task;
 use iced::widget::image::Handle;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::ReceiverStream;
 
+const AUDIO_WARMUP: Duration = Duration::from_millis(120);
 const FRAMES_PER_SECOND: u64 = 30;
 const LARGEST_EDGE: f32 = 1920.0;
 const NEAR_THE_END_MS: u64 = 250;
@@ -32,6 +34,7 @@ pub enum VideoEvent {
     },
     Ended(u64),
     Failed(u64, &'static str),
+    SoundUnavailable(u64),
 }
 
 #[derive(Debug)]
@@ -47,6 +50,7 @@ pub struct VideoPlayer {
     size: (u32, u32),
     resized: Option<Instant>,
     plays_after_scrub: bool,
+    pending_play: Option<(u32, u32)>,
     playback: Option<Arc<Playback>>,
 }
 
@@ -64,6 +68,7 @@ impl VideoPlayer {
             size: (0, 0),
             resized: None,
             plays_after_scrub: false,
+            pending_play: None,
             playback: None,
         }
     }
@@ -88,7 +93,7 @@ impl VideoPlayer {
     }
 
     pub fn is_on(&self) -> bool {
-        self.is_playing || self.plays_after_scrub
+        self.is_playing || self.plays_after_scrub || self.pending_play.is_some()
     }
 
     pub fn stop(&mut self) {
@@ -101,13 +106,39 @@ impl VideoPlayer {
     pub fn toggle_play(&mut self, size: (u32, u32)) -> Task<VideoEvent> {
         if self.is_on() {
             self.plays_after_scrub = false;
+            self.pending_play = None;
             self.stop();
             return Task::none();
         }
         if self.duration_ms > 0 && self.position_ms + NEAR_THE_END_MS >= self.duration_ms {
             self.position_ms = 0;
         }
+        if self.path.is_none() {
+            self.pending_play = Some(size);
+            return Task::none();
+        }
         self.start(size, true)
+    }
+
+    pub fn take_pending_play(&mut self) -> Task<VideoEvent> {
+        let Some(size) = self.pending_play.take() else {
+            return Task::none();
+        };
+        if self.path.is_some() {
+            return self.start(size, true);
+        }
+        Task::none()
+    }
+
+    pub fn resize_paused(&mut self, size: (u32, u32)) -> Task<VideoEvent> {
+        if !self.is_playing
+            && self.frame.is_some()
+            && self.path.is_some()
+            && frame_size(size) != frame_size(self.size)
+        {
+            return self.start(size, false);
+        }
+        Task::none()
     }
 
     pub fn toggle_mute(&mut self, size: (u32, u32)) -> Task<VideoEvent> {
@@ -121,6 +152,7 @@ impl VideoPlayer {
 
     pub fn scrub_to(&mut self, position_ms: u64) {
         self.plays_after_scrub |= self.is_playing;
+        self.pending_play = None;
         self.stop();
         self.position_ms = position_ms;
     }
@@ -158,6 +190,7 @@ impl VideoPlayer {
             path,
             size: frame_size(size),
             start_ms: self.position_ms,
+            duration_ms: self.duration_ms,
             plays,
             is_muted: self.is_muted,
         };
@@ -174,7 +207,8 @@ impl VideoPlayer {
         let playing = self.playback.as_ref().map(|playback| playback.session);
         let (VideoEvent::Frame { session, .. }
         | VideoEvent::Ended(session)
-        | VideoEvent::Failed(session, _)) = event;
+        | VideoEvent::Failed(session, _)
+        | VideoEvent::SoundUnavailable(session)) = event;
         if playing != Some(session) {
             return;
         }
@@ -200,6 +234,7 @@ impl VideoPlayer {
                 self.stop();
                 self.error = Some(message.to_owned());
             }
+            VideoEvent::SoundUnavailable(_) => {}
         }
     }
 }
@@ -292,50 +327,50 @@ struct Job {
     path: PathBuf,
     size: (u32, u32),
     start_ms: u64,
+    duration_ms: u64,
     plays: bool,
     is_muted: bool,
 }
 
-fn has_cuda_scale() -> bool {
-    static CUDA_SCALE: OnceLock<bool> = OnceLock::new();
-    *CUDA_SCALE.get_or_init(|| {
-        let list = |option: &str| -> Option<String> {
-            let mut command = Command::new("ffmpeg");
-            command.args(["-loglevel", "error", option]);
-            #[cfg(windows)]
-            std::os::windows::process::CommandExt::creation_flags(
-                &mut command,
-                diascope::CREATE_NO_WINDOW,
-            );
-            let output = command.stderr(Stdio::null()).output().ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            Some(String::from_utf8_lossy(&output.stdout).into_owned())
-        };
-        list("-hwaccels").is_some_and(|text| text.contains("cuda"))
-            && list("-filters").is_some_and(|text| text.contains("scale_cuda"))
-    })
+struct PooledFrame {
+    data: Vec<u8>,
+    pool: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for PooledFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        if !data.is_empty() {
+            let _ = self.pool.try_send(data);
+        }
+    }
 }
 
 impl Job {
     fn run(&self, playback: &Playback, tx: &mpsc::Sender<VideoEvent>) -> Option<VideoEvent> {
         let session = playback.session;
         let failed = |message| Some(VideoEvent::Failed(session, message));
-        let mut use_cuda = self.ffmpeg == "ffmpeg" && has_cuda_scale();
-        let rotation = if use_cuda {
+        let mut accel = if self.ffmpeg == "ffmpeg" {
+            video_hw_accel()
+        } else {
+            VideoHwAccel::None
+        };
+        let rotation = if accel != VideoHwAccel::None {
             diascope::scanner::video_rotation(&self.path)
         } else {
             0
         };
+        let (pool_tx, pool_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let mut audio_lead = Duration::ZERO;
         let mut current_shortcut: &[&str] = &[];
-        let program = self.spawn_pictures(
-            playback,
-            self.start_ms,
-            current_shortcut,
-            use_cuda,
-            rotation,
-        );
+        let program =
+            self.spawn_pictures(playback, self.start_ms, current_shortcut, accel, rotation);
         let Ok(pictures) = program else {
             return failed("Install ffmpeg to play videos here");
         };
@@ -349,19 +384,18 @@ impl Job {
         let mut startup = Duration::ZERO;
         let mut shown = 0;
         loop {
-            let mut pixels = vec![0; length];
+            let mut pixels = pool_rx.try_recv().unwrap_or_else(|_| vec![0; length]);
+            if pixels.len() != length {
+                pixels.resize(length, 0);
+            }
             if pictures.output.as_mut()?.read_exact(&mut pixels).is_err() {
-                if use_cuda && shown == 0 && !playback.is_stopped() {
+                if accel != VideoHwAccel::None && shown == 0 && !playback.is_stopped() {
+                    mark_hw_accel_failed(accel);
+                    accel = VideoHwAccel::None;
                     playback.end(pictures.id);
-                    use_cuda = false;
                     spawned = Instant::now();
-                    let next = self.spawn_pictures(
-                        playback,
-                        first_ms,
-                        current_shortcut,
-                        use_cuda,
-                        rotation,
-                    );
+                    let next =
+                        self.spawn_pictures(playback, first_ms, current_shortcut, accel, rotation);
                     pictures = next.ok().flatten()?;
                     continue;
                 }
@@ -372,31 +406,45 @@ impl Job {
             }
             let clock = *clock.get_or_insert_with(|| {
                 if self.plays && !self.is_muted {
-                    let _ = playback.spawn(&mut self.sound());
+                    match playback.spawn(&mut self.sound()) {
+                        Ok(Some(_)) => audio_lead = AUDIO_WARMUP,
+                        Err(_) => {
+                            let _ = tx.try_send(VideoEvent::SoundUnavailable(session));
+                        }
+                        _ => {}
+                    }
                 }
                 Instant::now()
             });
             let position_ms = first_ms + shown * 1000 / FRAMES_PER_SECOND;
             let due = Duration::from_millis(position_ms - self.start_ms);
-            let late = clock.elapsed().saturating_sub(due);
+            let elapsed = clock.elapsed().saturating_sub(audio_lead);
+            let late = elapsed.saturating_sub(due);
             if late > LATEST
                 && let Some(shortcut) = shortcuts.next().copied()
             {
                 current_shortcut = shortcut;
                 playback.end(pictures.id);
-                let ahead = clock.elapsed() + startup;
+                let ahead = elapsed + startup;
                 first_ms = self.start_ms + ahead.as_millis() as u64;
                 (spawned, shown) = (Instant::now(), 0);
                 let next =
-                    self.spawn_pictures(playback, first_ms, current_shortcut, use_cuda, rotation);
+                    self.spawn_pictures(playback, first_ms, current_shortcut, accel, rotation);
                 pictures = next.ok().flatten()?;
                 continue;
             }
-            thread::sleep(due.saturating_sub(clock.elapsed()));
+            thread::sleep(due.saturating_sub(elapsed));
             let frame = VideoEvent::Frame {
                 session,
                 position_ms,
-                handle: Handle::from_rgba(width, height, pixels),
+                handle: Handle::from_rgba(
+                    width,
+                    height,
+                    axum::body::Bytes::from_owner(PooledFrame {
+                        data: pixels,
+                        pool: pool_tx.clone(),
+                    }),
+                ),
             };
             if let Err(TrySendError::Closed(_)) = tx.try_send(frame) {
                 return None;
@@ -406,7 +454,9 @@ impl Job {
         if !self.plays || playback.is_stopped() {
             return None;
         }
-        if clock.is_none() && self.start_ms == 0 {
+        if clock.is_none()
+            && (self.start_ms == 0 || self.duration_ms == 0 || self.start_ms < self.duration_ms)
+        {
             return failed("This video cannot be played here. Open it in your video player.");
         }
         let end = Instant::now();
@@ -421,13 +471,13 @@ impl Job {
         playback: &Playback,
         start_ms: u64,
         shortcut: &[&str],
-        use_cuda: bool,
+        accel: VideoHwAccel,
         rotation: i32,
     ) -> io::Result<Option<Program>> {
-        let mut command = if use_cuda {
-            self.cuda_pictures(start_ms, shortcut, rotation)
-        } else {
-            self.pictures(start_ms, shortcut)
+        let mut command = match accel {
+            VideoHwAccel::Cuda => self.cuda_pictures(start_ms, shortcut, rotation),
+            VideoHwAccel::Vaapi => self.vaapi_pictures(start_ms, shortcut, rotation),
+            VideoHwAccel::None => self.pictures(start_ms, shortcut),
         };
         playback.spawn(&mut command)
     }
@@ -451,7 +501,7 @@ impl Job {
             .arg(&self.path)
             .args(["-an", "-sn", "-vf"])
             .arg(format!(
-                "scale_cuda=w={max_edge}:h={max_edge}:format=nv12:\
+                "scale_cuda=w='min(iw,{max_edge})':h='min(ih,{max_edge})':format=nv12:\
                  force_original_aspect_ratio=decrease,\
                  hwdownload,format=nv12,{turn}fps={FRAMES_PER_SECOND},{fill}"
             ));
@@ -462,6 +512,45 @@ impl Job {
             .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
             .stdout(Stdio::piped());
         command
+    }
+
+    #[cfg(target_os = "linux")]
+    fn vaapi_pictures(&self, start_ms: u64, shortcut: &[&str], rotation: i32) -> Command {
+        let (width, height) = self.size;
+        let max_edge = width.max(height);
+        let fill = fill_filter(width, height);
+        let turn = match rotation {
+            90 => "transpose=1,",
+            180 => "hflip,vflip,",
+            270 => "transpose=2,",
+            _ => "",
+        };
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .args(["-loglevel", "error", "-vaapi_device", "/dev/dri/renderD128"])
+            .args(["-noautorotate"])
+            .args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"])
+            .args(shortcut)
+            .args(["-ss", &seconds(start_ms), "-i"])
+            .arg(&self.path)
+            .args(["-an", "-sn", "-vf"])
+            .arg(format!(
+                "scale_vaapi=w='min(iw,{max_edge})':h='min(ih,{max_edge})':format=nv12:\
+                 force_original_aspect_ratio=decrease,\
+                 hwdownload,format=nv12,{turn}fps={FRAMES_PER_SECOND},{fill}"
+            ));
+        if !self.plays {
+            command.args(["-frames:v", "1"]);
+        }
+        command
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdout(Stdio::piped());
+        command
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn vaapi_pictures(&self, start_ms: u64, shortcut: &[&str], _rotation: i32) -> Command {
+        self.pictures(start_ms, shortcut)
     }
 
     fn pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
@@ -715,6 +804,7 @@ mod tests {
             size: SIZE,
             start_ms: 0,
             plays: true,
+            duration_ms: 5_000,
             is_muted: true,
         };
         let (tx, mut rx) = mpsc::channel(500);
@@ -755,6 +845,27 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(playback.is_stopped() && playback.has_ended());
         assert!(playback.spawn(&mut wait).unwrap().is_none(), "too late");
+    }
+
+    #[tokio::test]
+    async fn play_before_source_starts_when_source_arrives() {
+        let folder = folder("pending");
+        let Some(path) = clip(&folder, "clip.mp4", &[]) else {
+            return;
+        };
+        let mut player = VideoPlayer::new(1, None);
+        player.is_muted = true;
+        let _ = player.toggle_play(SIZE);
+        assert!(player.is_on() && !player.is_playing);
+        assert!(player.playback.is_none(), "nothing to play yet");
+        player.set_source(path);
+        let play = player.take_pending_play();
+        assert!(player.is_playing && player.is_on());
+        assert!(run(&mut player, play).await > 10);
+        assert!(!player.is_playing && player.error.is_none());
+        let _ = player.take_pending_play();
+        assert!(player.playback.is_none(), "played only once");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

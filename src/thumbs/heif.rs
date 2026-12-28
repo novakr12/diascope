@@ -1,16 +1,20 @@
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use image::DynamicImage;
+use image::{DynamicImage, GrayImage, RgbImage};
+use jpeg_decoder::PixelFormat;
 
+use super::ThumbSize;
 use crate::scanner::run_command_cancellable;
 
 const PHOTO: &str = "photo.jpg";
 const FIRST_PHOTO: &str = "photo-1.jpg";
+const THUMB: &str = "thumb.png";
 /// Most bytes of a `meta` box read into memory, so a corrupted file cannot
 /// make the scan allocate without bound.
 const MAX_META_BYTES: u64 = 16 << 20;
@@ -401,12 +405,78 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Whether `heif-thumbnailer` (libheif) is installed, probed once per process.
+///
+/// Started without arguments it prints its usage and exits at once, so `status`
+/// is `Ok` with a non-zero code when the program exists and `Err(NotFound)`
+/// when it does not.
+pub(super) fn has_thumbnailer() -> bool {
+    static HAS_THUMBNAILER: OnceLock<bool> = OnceLock::new();
+    *HAS_THUMBNAILER.get_or_init(|| {
+        let mut command = Command::new("heif-thumbnailer");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            crate::CREATE_NO_WINDOW,
+        );
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    })
+}
+
+/// Decode an HEIC or AVIF photo with the installed external decoder.
+///
+/// Grid thumbnails come from the JPEG that libheif keeps inside the file, which
+/// `heif-thumbnailer` copies out in about 50 ms; lightbox ones are rendered by
+/// the same program straight from the primary image, scaled in memory. A full
+/// decode is far more expensive, so its output is read back with the DCT scaler
+/// and a 200MP frame is never allocated whole.
 pub(super) fn decode(
     path: &Path,
+    size: ThumbSize,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<DynamicImage, String> {
     let cannot = |reason: &str| format!("cannot decode {}: {reason}", path.display());
+    // `heif-thumbnailer` copies the JPEG that libheif keeps inside the file in
+    // about 50 ms, and with `-p` it renders the primary image instead, scaling
+    // it in memory. That is three times faster than `heif-dec` writing a full
+    // 200MP JPEG to disk, and it never upscales a smaller photo. `Original`
+    // still needs more pixels than the thumbnailer offers.
+    let thumbnail = matches!(size, ThumbSize::Sm | ThumbSize::Lg)
+        .then_some(size)
+        .filter(|_| has_thumbnailer() && !cancel.load(Ordering::Relaxed));
+    if let Some(size) = thumbnail {
+        let folder = Folder::new().map_err(|err| cannot(&err.to_string()))?;
+        let mut command = Command::new("heif-thumbnailer");
+        if size == ThumbSize::Lg {
+            command.arg("-p");
+        }
+        command
+            .arg("-s")
+            .arg(size.max_edge().to_string())
+            .arg(path)
+            .arg(folder.0.join(THUMB));
+        match run_command_cancellable(command, timeout, cancel) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                return Err(cannot("cancelled"));
+            }
+            Ok(output) if output.status.success() => {
+                let photo = image::open(folder.0.join(THUMB))
+                    .ok()
+                    .filter(|photo| photo.width() > 0 && photo.height() > 0);
+                if let Some(photo) = photo {
+                    return Ok(photo);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let expected = dimensions(path);
     let mut is_installed = false;
     for program in ["heif-dec", "heif-convert", "ffmpeg"] {
@@ -422,9 +492,10 @@ pub(super) fn decode(
                 .args(["-frames:v", "1", "-q:v", "2"]);
         } else if program == "heif-dec" {
             // `--quiet` keeps the progress bar off stdout, and a fixed tile
-            // count stops concurrent decodes from starting a thread per core.
+            // count stops concurrent decodes from starting a thread per core;
+            // four tiles are still much faster than two on a 200MP photo.
             command
-                .args(["--quiet", "--tile-threads", "2", "-q", "90"])
+                .args(["--quiet", "--tile-threads", "4", "-q", "85"])
                 .arg(path);
         } else {
             command.args(["-q", "95"]).arg(path);
@@ -434,10 +505,9 @@ pub(super) fn decode(
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             _ => is_installed = true,
         }
-        let photo = [PHOTO, FIRST_PHOTO]
-            .iter()
-            .find_map(|name| image::open(folder.0.join(name)).ok())
-            .filter(|photo| decoded_whole_image(program, expected, photo));
+        let photo = [PHOTO, FIRST_PHOTO].iter().find_map(|name| {
+            open_decoded(&folder.0.join(name), program, expected, size.max_edge())
+        });
         if let Some(photo) = photo {
             return Ok(photo);
         }
@@ -449,17 +519,75 @@ pub(super) fn decode(
     }))
 }
 
+/// Read back the photo a decoder wrote, scaled to fit `max_edge`.
+///
+/// The DCT scaler is tried first: it decodes only the coefficients of a grid
+/// matching the thumbnail, where `image::open` would allocate the full 600 MB
+/// frame before any resizing.
+fn open_decoded(
+    file_path: &Path,
+    program: &str,
+    expected: Option<(u32, u32)>,
+    max_edge: u32,
+) -> Option<DynamicImage> {
+    if let Some(photo) = read_scaled_jpeg(file_path, program, expected, max_edge) {
+        return Some(photo);
+    }
+    image::open(file_path)
+        .ok()
+        .filter(|photo| decoded_whole_dims(program, expected, (photo.width(), photo.height())))
+}
+
+/// Decode the JPEG with the DCT scaler, which keeps only the grid that fits
+/// `max_edge` in memory.
+fn read_scaled_jpeg(
+    file_path: &Path,
+    program: &str,
+    expected: Option<(u32, u32)>,
+    max_edge: u32,
+) -> Option<DynamicImage> {
+    let file = File::open(file_path).ok()?;
+    let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(file));
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let (source_width, source_height, pixel_format) = (info.width, info.height, info.pixel_format);
+    // `ffmpeg` may stop at one tile, so it is judged by the size of the whole
+    // photo, before any scaling.
+    if !decoded_whole_dims(
+        program,
+        expected,
+        (u32::from(source_width), u32::from(source_height)),
+    ) {
+        return None;
+    }
+    if !matches!(pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+        return None;
+    }
+    let edge = u16::try_from(max_edge).unwrap_or(u16::MAX);
+    if source_width >= source_height && source_width > edge {
+        let _ = decoder.scale(edge, u16::MAX);
+    } else if source_height > edge {
+        let _ = decoder.scale(u16::MAX, edge);
+    }
+    let bytes = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    match info.pixel_format {
+        PixelFormat::L8 => GrayImage::from_raw(width, height, bytes).map(DynamicImage::ImageLuma8),
+        _ => RgbImage::from_raw(width, height, bytes).map(DynamicImage::ImageRgb8),
+    }
+}
+
 /// libheif stitches tiles and applies `irot` and `clap` itself, so its output
 /// can be trusted as it is. `ffmpeg` may stop at a single tile, so it is only
 /// accepted when the frame is the size of the whole photo.
-fn decoded_whole_image(program: &str, expected: Option<(u32, u32)>, photo: &DynamicImage) -> bool {
+fn decoded_whole_dims(program: &str, expected: Option<(u32, u32)>, found: (u32, u32)) -> bool {
     if program != "ffmpeg" {
         return true;
     }
     let Some((width, height)) = expected else {
         return true;
     };
-    let found = (photo.width(), photo.height());
     found == (width, height) || found == (height, width)
 }
 
@@ -533,9 +661,25 @@ mod tests {
     fn a_missing_or_broken_photo_is_an_error() {
         let folder = Folder::new().unwrap();
         let path = folder.0.join("broken.heic");
-        assert!(decode(&path, Duration::from_secs(20), &AtomicBool::new(false)).is_err());
+        assert!(
+            decode(
+                &path,
+                ThumbSize::Lg,
+                Duration::from_secs(20),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         std::fs::write(&path, b"no photo").unwrap();
-        assert!(decode(&path, Duration::from_secs(20), &AtomicBool::new(false)).is_err());
+        assert!(
+            decode(
+                &path,
+                ThumbSize::Lg,
+                Duration::from_secs(20),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
     #[test]

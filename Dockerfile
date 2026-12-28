@@ -21,9 +21,11 @@ RUN find src web -type f -exec touch {} + \
 
 FROM debian:trixie-slim
 
-# ffmpeg makes the video thumbnails, libheif-examples reads HEIC and AVIF photos.
+# ffmpeg makes the video thumbnails, libheif-examples reads HEIC and AVIF photos,
+# the two plugins teach libheif the HEVC (HEIC) and AV1 (AVIF) codecs.
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends ffmpeg libheif-examples \
+      libheif-plugin-libde265 libheif-plugin-dav1d \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin diascope \

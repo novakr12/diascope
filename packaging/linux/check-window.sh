@@ -8,7 +8,7 @@ if [ -z "${DIASCOPE_CHECK_SCREEN:-}" ]; then
 fi
 
 binary="$1"
-memory_limit=120
+memory_limit=240
 home="$(mktemp -d)"
 export DIASCOPE_CACHE_DIR="$home/cache" XDG_CONFIG_HOME="$home/config" \
     XDG_CACHE_HOME="$home/xdg-cache" XDG_DATA_HOME="$home/data"

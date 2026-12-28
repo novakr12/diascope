@@ -7,7 +7,7 @@ use std::time::Duration;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{ErrorKind, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use walkdir::WalkDir;
 
 use super::walk::rel_path_of;
@@ -17,6 +17,10 @@ const QUIET: Duration = Duration::from_millis(300);
 const MAX_WAIT: Duration = Duration::from_millis(1500);
 const SETTLE: Duration = Duration::from_millis(50);
 const MAX_PATHS: usize = 5_000;
+/// How long to wait before trying a scan that failed again.
+const RETRY: Duration = Duration::from_secs(5);
+/// How many times a failing scan is retried before waiting for the next event.
+const MAX_RETRIES: u32 = 3;
 
 #[derive(Default)]
 struct Pending {
@@ -134,7 +138,34 @@ async fn apply_changes(
     pending: Arc<Mutex<Pending>>,
     mut woken: mpsc::Receiver<()>,
 ) {
-    while woken.recv().await.is_some() {
+    // Consecutive failed scans, and when the next attempt is due. A failure is
+    // usually transient (the index is busy, a drive is spinning up), so it is
+    // retried a few times; after that only a new event wakes the watcher again.
+    let mut failures: u32 = 0;
+    let mut retry_at: Option<Instant> = None;
+
+    loop {
+        // Either a change arrives, or a scan that failed is due again.
+        match retry_at.take() {
+            Some(due) => {
+                tokio::select! {
+                    event = woken.recv() => {
+                        if event.is_none() {
+                            return;
+                        }
+                        failures = 0;
+                    }
+                    () = sleep_until(due) => {}
+                }
+            }
+            None => {
+                if woken.recv().await.is_none() {
+                    return;
+                }
+                failures = 0;
+            }
+        }
+
         let deadline = Instant::now() + MAX_WAIT;
         while Instant::now() < deadline
             && let quiet = deadline.min(Instant::now() + QUIET)
@@ -148,9 +179,20 @@ async fn apply_changes(
         };
         let paths = (!changes.everything).then(|| changes.paths.into_iter().collect());
         let scan = tokio::task::spawn_blocking(move || shared.scan_changes(paths)).await;
-        if let Err(err) = scan.unwrap_or_else(|err| Err(err.to_string())) {
-            eprintln!("diascope: watcher scan failed: {err}");
-            lock_unpoisoned(&pending).everything = true;
+        match scan.unwrap_or_else(|err| Err(err.to_string())) {
+            Ok(()) => failures = 0,
+            Err(err) => {
+                eprintln!("diascope: watcher scan failed: {err}");
+                lock_unpoisoned(&pending).everything = true;
+                failures = failures.saturating_add(1);
+                if failures <= MAX_RETRIES {
+                    eprintln!("diascope: watching again in {} seconds", RETRY.as_secs());
+                    retry_at = Some(Instant::now() + RETRY);
+                } else {
+                    eprintln!("diascope: giving up on the scan until the folder changes");
+                    failures = 0;
+                }
+            }
         }
     }
 }

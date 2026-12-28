@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 use diascope::db::TimelineItem;
 use diascope::server::ActiveLibrary;
@@ -10,11 +9,12 @@ use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use iced::task;
 use iced::widget::image::Handle;
 use image::RgbImage;
-use jpeg_decoder::PixelFormat;
 
 use super::timeline::{Tile, Timeline};
 
 pub type Pixels = (u32, u32);
+
+const READY_BUDGET_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Thumbnail {
@@ -31,10 +31,11 @@ pub struct Request {
 
 #[derive(Debug)]
 pub struct Thumbnails {
-    ready: HashMap<u64, Thumbnail>,
+    ready: HashMap<u64, (Thumbnail, u64)>,
     failed: HashMap<u64, i64>,
     loading: HashMap<u64, task::Handle>,
     at_once: usize,
+    clock: u64,
 }
 
 impl Default for Thumbnails {
@@ -45,6 +46,7 @@ impl Default for Thumbnails {
             failed: HashMap::new(),
             loading: HashMap::new(),
             at_once: cores.clamp(2, 4),
+            clock: 0,
         }
     }
 }
@@ -54,9 +56,15 @@ pub fn size_in_pixels(tile: &Tile, scale: f32) -> Pixels {
     (pixels(tile.width), pixels(tile.height))
 }
 
+fn tile_bytes((width, height): Pixels) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
 impl Thumbnails {
     pub fn get(&self, id: u64) -> Option<&Thumbnail> {
-        self.ready.get(&id)
+        self.ready.get(&id).map(|(thumb, _)| thumb)
     }
 
     pub fn retry_failed(&mut self) {
@@ -85,8 +93,14 @@ impl Thumbnails {
             .flat_map(|row| &timeline.items[row.items.clone()])
             .map(|item| item.id)
             .collect();
-        self.ready.retain(|id, _| near.contains(id));
+        self.clock = self.clock.wrapping_add(1);
+        for id in &near {
+            if let Some((_, stamp)) = self.ready.get_mut(id) {
+                *stamp = self.clock;
+            }
+        }
         self.loading.retain(|id, _| near.contains(id));
+        self.evict_ready(&near);
 
         rows.sort_by(|a, b| (a.top - middle).abs().total_cmp(&(b.top - middle).abs()));
         let free = self.at_once.saturating_sub(self.loading.len());
@@ -108,9 +122,37 @@ impl Thumbnails {
         {
             return false;
         }
-        self.ready.get(&item.id).is_none_or(|thumbnail| {
-            thumbnail.mtime_ns != item.mtime_ns || (thumbnail.size != *size && !is_resizing)
-        })
+        self.ready
+            .get(&item.id)
+            .map(|(thumb, _)| thumb)
+            .is_none_or(|thumbnail| {
+                thumbnail.mtime_ns != item.mtime_ns || (thumbnail.size != *size && !is_resizing)
+            })
+    }
+
+    fn evict_ready(&mut self, protected: &HashSet<u64>) {
+        self.evict_to(protected, READY_BUDGET_BYTES);
+    }
+
+    fn evict_to(&mut self, protected: &HashSet<u64>, budget: usize) {
+        let mut total: usize = self
+            .ready
+            .values()
+            .map(|(thumbnail, _)| tile_bytes(thumbnail.size))
+            .sum();
+        while total > budget {
+            let oldest = self
+                .ready
+                .iter()
+                .filter(|(id, _)| !protected.contains(*id))
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(id, (thumbnail, _))| (*id, tile_bytes(thumbnail.size)));
+            let Some((id, bytes)) = oldest else {
+                break;
+            };
+            self.ready.remove(&id);
+            total = total.saturating_sub(bytes);
+        }
     }
 
     pub fn finish(&mut self, Request { item, size }: Request, handle: Option<Handle>) {
@@ -122,7 +164,8 @@ impl Thumbnails {
                     size,
                     handle,
                 };
-                self.ready.insert(item.id, thumbnail);
+                self.clock = self.clock.wrapping_add(1);
+                self.ready.insert(item.id, (thumbnail, self.clock));
             }
             None => {
                 self.failed.insert(item.id, item.mtime_ns);
@@ -135,61 +178,13 @@ pub async fn load(
     library: ActiveLibrary,
     Request { item, size }: Request,
 ) -> Result<Handle, String> {
-    let db = library.db.clone();
-    let media = super::blocking(move || db.get_by_id(&item.media_id()))
-        .await?
-        .ok_or("the file is gone")?;
-    let (bytes, mime) = library
-        .thumbs
-        .get_or_generate(&library.root_dir, &media, ThumbSize::Sm)
-        .await?;
-    if mime != JPEG_MIME {
-        return Err("no picture".to_owned());
-    }
+    let image = load_picture(&library, item, ThumbSize::Sm).await?;
     super::blocking(move || {
-        let image = decode_jpeg_for_tile(&bytes, size)?;
         let crop = ResizeOptions::new().fit_into_destination(None);
         let image = resized(&image, size, crop, FilterType::Bilinear)?;
         Ok(handle_of(&image))
     })
     .await
-}
-
-fn decode_jpeg_for_tile(bytes: &[u8], (width, height): Pixels) -> Result<RgbImage, String> {
-    if let Some(image) = decode_jpeg_scaled(bytes, width, height) {
-        return Ok(image);
-    }
-    image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
-        .map(image::DynamicImage::into_rgb8)
-        .map_err(|err| err.to_string())
-}
-
-fn decode_jpeg_scaled(bytes: &[u8], width: u32, height: u32) -> Option<RgbImage> {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
-        return None;
-    }
-    let target_w = u16::try_from(width).unwrap_or(u16::MAX);
-    let target_h = u16::try_from(height).unwrap_or(u16::MAX);
-    if info.width > target_w || info.height > target_h {
-        let _ = decoder.scale(target_w, target_h);
-    }
-    let raw = decoder.decode().ok()?;
-    let info = decoder.info()?;
-    let (w, h) = (u32::from(info.width), u32::from(info.height));
-    match info.pixel_format {
-        PixelFormat::RGB24 => RgbImage::from_raw(w, h, raw),
-        PixelFormat::L8 => {
-            let mut rgb = Vec::with_capacity(raw.len() * 3);
-            for gray in raw {
-                rgb.extend_from_slice(&[gray, gray, gray]);
-            }
-            RgbImage::from_raw(w, h, rgb)
-        }
-        _ => None,
-    }
 }
 
 pub async fn load_picture(
@@ -249,4 +244,52 @@ fn handle_of(image: &RgbImage) -> Handle {
         .flat_map(|[r, g, b]| [*r, *g, *b, 255])
         .collect();
     Handle::from_rgba(image.width(), image.height(), pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TILE: Pixels = (1024, 1024);
+
+    fn cached(ids: &[(u64, u64)]) -> Thumbnails {
+        let mut thumbnails = Thumbnails::default();
+        for &(id, stamp) in ids {
+            let handle = Handle::from_rgba(TILE.0, TILE.1, Vec::new());
+            let thumbnail = Thumbnail {
+                mtime_ns: 1,
+                size: TILE,
+                handle,
+            };
+            thumbnails.ready.insert(id, (thumbnail, stamp));
+        }
+        thumbnails
+    }
+
+    fn protected(ids: &[u64]) -> HashSet<u64> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn off_screen_tiles_are_kept_while_the_budget_holds() {
+        let mut thumbnails = cached(&[(1, 1), (2, 2), (3, 3)]);
+        thumbnails.evict_to(&protected(&[3]), READY_BUDGET_BYTES);
+        assert_eq!(thumbnails.ready.len(), 3);
+        assert!(thumbnails.get(1).is_some());
+    }
+
+    #[test]
+    fn the_oldest_off_screen_tiles_are_evicted_first() {
+        let mut thumbnails = cached(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
+        let budget = tile_bytes(TILE) * 2;
+        thumbnails.evict_to(&protected(&[4]), budget);
+        assert_eq!(thumbnails.ready.len(), 2);
+        assert!(!thumbnails.ready.contains_key(&1));
+        assert!(!thumbnails.ready.contains_key(&2));
+        assert!(thumbnails.get(3).is_some() && thumbnails.get(4).is_some());
+
+        // The protected tile survives even when it is the oldest of all.
+        thumbnails.evict_to(&protected(&[3, 4]), 0);
+        assert_eq!(thumbnails.ready.len(), 2);
+    }
 }

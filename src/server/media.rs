@@ -22,7 +22,11 @@ pub(super) async fn status(
 
     Ok(Json(json!({
         "version": crate::config::VERSION,
-        "root": library.root_display(),
+        "root": if shared.is_some() {
+            library.root_name()
+        } else {
+            library.root_display()
+        },
         "scanning": library.scanner.is_scanning(),
         "total_photos": stats.total_photos,
         "total_videos": stats.total_videos,

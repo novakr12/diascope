@@ -31,6 +31,8 @@ const TOGGLED_ZOOM: f32 = 2.5;
 pub const ZOOM_STEP: f32 = 1.35;
 const DRAG_DISTANCE: f32 = 4.0;
 const SWIPE_DISTANCE: f32 = 48.0;
+const MAX_PREVIEW_ENTRIES: usize = 12;
+const MAX_PREVIEW_BYTES: usize = 64 << 20;
 const EDGE_STEP: u32 = 1024;
 const BANDS: usize = 4;
 const SLIDE_MS: u64 = 200;
@@ -71,7 +73,7 @@ pub struct Viewer {
     slide: Option<Slide>,
     stage: Size,
     scale: f32,
-    previews: HashMap<PhotoKey, Picture>,
+    previews: PreviewCache,
     original: Option<(u32, Picture)>,
     loading: HashMap<(PhotoKey, ThumbSize), task::Handle>,
     failed: HashMap<(PhotoKey, ThumbSize), String>,
@@ -98,6 +100,69 @@ fn key_of(item: TimelineItem) -> PhotoKey {
     (item.id, item.mtime_ns)
 }
 
+/// A least recently used cache of decoded previews, bounded in entries and bytes.
+#[derive(Debug, Default)]
+pub struct PreviewCache {
+    entries: HashMap<PhotoKey, (Picture, u64)>,
+    clock: u64,
+}
+
+impl PreviewCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&self, key: &PhotoKey) -> Option<&Picture> {
+        self.entries.get(key).map(|(picture, _)| picture)
+    }
+
+    fn contains_key(&self, key: &PhotoKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn touch(&mut self, key: PhotoKey) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((_, stamp)) = self.entries.get_mut(&key) {
+            *stamp = self.clock;
+        }
+    }
+
+    fn insert(&mut self, key: PhotoKey, picture: Picture) {
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (picture, self.clock));
+    }
+
+    fn trim(&mut self, protected: &[PhotoKey]) {
+        let mut total: usize = self
+            .entries
+            .values()
+            .map(|(picture, _)| preview_bytes(picture))
+            .sum();
+        while self.entries.len() > MAX_PREVIEW_ENTRIES || total > MAX_PREVIEW_BYTES {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(key, _)| !protected.contains(key))
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(key, (picture, _))| (*key, preview_bytes(picture)));
+            let Some((key, freed)) = oldest else {
+                break;
+            };
+            self.entries.remove(&key);
+            total = total.saturating_sub(freed);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn preview_bytes(picture: &Picture) -> usize {
+    picture.0.width() as usize * picture.0.height() as usize * 3
+}
+
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub handle: Handle,
@@ -113,6 +178,15 @@ struct Slide {
 
 impl Viewer {
     pub fn new(index: usize, item: TimelineItem, scale: f32) -> Self {
+        Self::with_previews(index, item, scale, PreviewCache::default())
+    }
+
+    pub fn with_previews(
+        index: usize,
+        item: TimelineItem,
+        scale: f32,
+        previews: PreviewCache,
+    ) -> Self {
         Self {
             index,
             item,
@@ -123,13 +197,17 @@ impl Viewer {
             slide: None,
             stage: Size::ZERO,
             scale,
-            previews: HashMap::new(),
+            previews,
             original: None,
             loading: HashMap::new(),
             failed: HashMap::new(),
             is_panning: false,
             frame: RefCell::default(),
         }
+    }
+
+    pub fn into_previews(self) -> PreviewCache {
+        self.previews
     }
 
     pub fn is_zoomed(&self) -> bool {
@@ -237,10 +315,26 @@ impl Viewer {
     }
 
     fn natural_size(&self) -> Size {
-        let picture = || self.picture().map(|picture| picture.0.dimensions());
+        let picture = self.picture().map(|picture| picture.0.dimensions());
         let (width, height) = match (self.item.width, self.item.height) {
-            (0, _) | (_, 0) => picture().unwrap_or((4, 3)),
-            size => size,
+            (0, _) | (_, 0) => picture.unwrap_or((4, 3)),
+            (width, height) => match picture {
+                Some((pw, ph)) if pw > 0 && ph > 0 => {
+                    let item_ratio = f64::from(width) / f64::from(height);
+                    let pic_ratio = f64::from(pw) / f64::from(ph);
+                    if (item_ratio / pic_ratio - 1.0).abs() > 0.03 {
+                        let longest = f64::from(width.max(height));
+                        let scale = longest / f64::from(pw.max(ph));
+                        (
+                            (f64::from(pw) * scale).round().max(1.0) as u32,
+                            (f64::from(ph) * scale).round().max(1.0) as u32,
+                        )
+                    } else {
+                        (width, height)
+                    }
+                }
+                _ => (width, height),
+            },
         };
         Size::new(width as f32, height as f32) * (1.0 / self.scale)
     }
@@ -295,7 +389,7 @@ impl Viewer {
 
     pub fn wanted(
         &mut self,
-        neighbours: [Option<TimelineItem>; 2],
+        neighbours: impl IntoIterator<Item = Option<TimelineItem>>,
     ) -> Vec<(TimelineItem, ThumbSize)> {
         let near: Vec<TimelineItem> = std::iter::once(self.item)
             .chain(neighbours.into_iter().flatten())
@@ -305,14 +399,21 @@ impl Viewer {
             ThumbSize::Original(_) => photo == current,
             _ => near.iter().any(|item| key_of(*item) == photo),
         };
-        self.previews.retain(|key, _| is_near(*key, ThumbSize::Lg));
+        let protected: Vec<PhotoKey> = near.iter().map(|item| key_of(*item)).collect();
+        for key in &protected {
+            self.previews.touch(*key);
+        }
+        self.previews.trim(&protected);
         self.loading.retain(|(key, size), _| is_near(*key, *size));
         self.failed.retain(|(key, size), _| is_near(*key, *size));
 
-        let mut wanted: Vec<_> = near
-            .iter()
-            .filter(|item| !self.previews.contains_key(&key_of(**item)))
-            .map(|item| (*item, ThumbSize::Lg))
+        let ready = self.previews.contains_key(&current)
+            || self.failed.contains_key(&(current, ThumbSize::Lg));
+        let pending = if ready { near } else { vec![self.item] };
+        let mut wanted: Vec<_> = pending
+            .into_iter()
+            .filter(|item| !self.previews.contains_key(&key_of(*item)))
+            .map(|item| (item, ThumbSize::Lg))
             .collect();
         match (self.wanted_edge(), &self.original) {
             (None, _) => self.original = None,
@@ -763,9 +864,30 @@ impl Widget<Message, Theme, Renderer> for Stage<'_> {
                 handle: handle.clone(),
                 place: self.viewer.place(),
             };
+            let fit_preview = |handle: &Handle| {
+                let target = self.viewer.place();
+                let place = match handle {
+                    Handle::Rgba { width, height, .. } if *width > 0 && *height > 0 => {
+                        let (w, h) = (*width as f32, *height as f32);
+                        let fit = (target.width / w).min(target.height / h);
+                        let (pw, ph) = ((w * fit).round().max(1.0), (h * fit).round().max(1.0));
+                        Rectangle {
+                            x: (target.x + (target.width - pw) / 2.0).round(),
+                            y: (target.y + (target.height - ph) / 2.0).round(),
+                            width: pw,
+                            height: ph,
+                        }
+                    }
+                    _ => target,
+                };
+                Frame {
+                    handle: handle.clone(),
+                    place,
+                }
+            };
             let shown = (self.video.as_ref().map(whole))
                 .or_else(|| self.viewer.frame())
-                .or_else(|| self.preview.as_ref().map(whole));
+                .or_else(|| self.preview.as_ref().map(fit_preview));
             let (moved, last) = self.viewer.slide.as_ref().map_or((0.0, None), |slide| {
                 let whole = (bounds.width + SLIDE_GAP) * self.scale * slide.direction;
                 let moved = (whole * (1.0 - slide.motion.share())).round();
@@ -920,9 +1042,12 @@ mod tests {
         let mut viewer = viewer(photo(1, 6000, 4000));
         let neighbours = [Some(photo(2, 6000, 4000)), None];
         let first = viewer.wanted(neighbours);
-        assert_eq!(sizes(&first), [(1, ThumbSize::Lg), (2, ThumbSize::Lg)]);
+        assert_eq!(sizes(&first), [(1, ThumbSize::Lg)]);
 
         viewer.loaded(photo(1, 6000, 4000), ThumbSize::Lg, Ok(picture(1600, 1067)));
+        let second = viewer.wanted(neighbours);
+        assert_eq!(sizes(&second), [(2, ThumbSize::Lg)]);
+
         viewer.loaded(photo(2, 6000, 4000), ThumbSize::Lg, Ok(picture(1600, 1067)));
         assert!(viewer.wanted(neighbours).is_empty());
 
@@ -938,7 +1063,36 @@ mod tests {
 
         viewer.show(2, photo(2, 6000, 4000));
         assert_eq!(sizes(&viewer.wanted([None, None])), []);
-        assert_eq!(viewer.previews.len(), 1);
+        // The preview of the photo just left is kept, it is still in the cache.
+        assert_eq!(viewer.previews.len(), 2);
+    }
+
+    #[test]
+    fn the_preview_cache_evicts_the_oldest_photos_first() {
+        let mut cache = PreviewCache::default();
+        let last = MAX_PREVIEW_ENTRIES as u64 + 1;
+        for id in 0..=last {
+            cache.insert((id, 1), picture(64, 64));
+        }
+        cache.trim(&[(0, 1)]);
+        assert_eq!(cache.len(), MAX_PREVIEW_ENTRIES);
+        assert!(cache.contains_key(&(0, 1)));
+        assert!(!cache.contains_key(&(1, 1)));
+        assert!(!cache.contains_key(&(2, 1)));
+        assert!(cache.contains_key(&(last, 1)));
+    }
+
+    #[test]
+    fn a_rotated_picture_is_not_stretched_to_stale_metadata() {
+        let item = photo(1, 16320, 12240);
+        let mut viewer = viewer(item);
+        viewer.loaded(item, ThumbSize::Lg, Ok(picture(1200, 1600)));
+        let place = viewer.place();
+        assert!(place.width < place.height, "{place:?}");
+        assert!(
+            (place.width / place.height - 0.75).abs() < 0.001,
+            "{place:?}"
+        );
     }
 
     #[test]

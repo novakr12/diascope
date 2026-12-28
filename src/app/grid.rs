@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use iced::advanced::graphics::core::touch;
@@ -185,8 +187,11 @@ impl Grid<'_> {
         };
         let label = format::duration(duration.into());
         let width = width_of(&label, 10.5, Font::DEFAULT) + 12.0;
+        if place.width < width + 12.0 || place.height < 52.0 {
+            return;
+        }
         let pill = Rectangle {
-            x: place.x + place.width - width - 6.0,
+            x: (place.x + place.width - width - 6.0).max(place.x + 4.0),
             y: place.y + place.height - 24.0,
             width,
             height: 18.0,
@@ -243,8 +248,28 @@ fn line_of(content: String, size: f32, font: Font, bounds: Size) -> Text {
 
 fn width_of(content: &str, size: f32, font: Font) -> f32 {
     use iced::advanced::text::Paragraph as _;
+    thread_local! {
+        static WIDTHS: RefCell<HashMap<(String, u32, bool), f32>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (
+        content.to_owned(),
+        size.to_bits(),
+        font.weight == iced::font::Weight::Semibold,
+    );
+    if let Some(width) = WIDTHS.with(|cache| cache.borrow().get(&key).copied()) {
+        return width;
+    }
     let line = line_of(content.to_owned(), size, font, Size::INFINITE);
-    <Renderer as text::Renderer>::Paragraph::with_text(line.as_ref()).min_width()
+    let width = <Renderer as text::Renderer>::Paragraph::with_text(line.as_ref()).min_width();
+    WIDTHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(key, width);
+    });
+    width
 }
 
 fn write(

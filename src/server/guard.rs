@@ -218,6 +218,9 @@ fn check(method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
             "unknown host name: open Diascope by its IP address or Tailscale name",
         ));
     }
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return Err(ApiError::forbidden("shared library is read-only"));
+    }
 
     let same_origin = headers.get(header::ORIGIN).is_none_or(|origin| {
         let origin_host = origin.to_str().ok().and_then(|text| text.split_once("://"));

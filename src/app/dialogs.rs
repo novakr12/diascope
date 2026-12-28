@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const PICKER_TITLE: &str = "Choose Photo Folder";
+#[cfg(target_os = "windows")]
 const CANNOT_OPEN: &str = "The system could not open this file.";
 
 pub async fn pick_folder(initial: PathBuf) -> Option<PathBuf> {
@@ -153,9 +154,13 @@ pub fn open(path: PathBuf) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    match opener.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err(CANNOT_OPEN.to_owned()),
+    match opener.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
         Err(_) => Err("xdg-open is not installed.".to_owned()),
     }
 }

@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
+use std::time::{Duration, SystemTime};
 
 use fast_image_resize::FilterType;
 use image::RgbImage;
@@ -25,6 +26,7 @@ pub(crate) use heif::dimensions as heif_dimensions;
 use photo::Photo;
 pub(crate) use photo::is_heif;
 pub use video::SQUARE_PIXELS;
+pub use video::{VideoHwAccel, mark_hw_accel_failed, video_hw_accel};
 
 /// MIME type of generated thumbnails.
 pub const JPEG_MIME: &str = "image/jpeg";
@@ -168,11 +170,12 @@ impl ThumbCache {
                 cancel: Arc::clone(&cancel.0),
                 orientation,
             };
+            let cancelled = Arc::clone(&cancel.0);
             let (same_job, step) = blocking(move || {
                 let step = task.run();
                 drop(permit);
                 if let Step::Finished(outcome) = &step {
-                    *job = Some(outcome.clone());
+                    store_outcome(&mut job, outcome, &cancelled);
                 }
                 Ok((job, step))
             })
@@ -255,6 +258,57 @@ impl ThumbCache {
             (is_thumb && !id.is_empty()).then(|| (id.to_owned(), entry.path()))
         })
     }
+
+    /// Delete every cached file that the index no longer asks for.
+    ///
+    /// `live` maps each indexed media id to its current `mtime_ns`: thumbnails
+    /// of edited files, of deleted files and the legacy WebP files go, and
+    /// temporary files left behind by an interrupted write are swept once they
+    /// are an hour old.
+    pub fn prune(&self, live: &HashMap<String, i64>) {
+        let entries = std::fs::read_dir(&self.cache_dir).into_iter().flatten();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = entry.path();
+            let doomed = if name.ends_with(".webp") {
+                true
+            } else if name.ends_with(".jpg") {
+                thumb_key(&name).is_some_and(|(id, mtime)| live.get(id) != Some(&mtime))
+            } else if name.contains(".tmp") {
+                is_stale_temp(&path)
+            } else {
+                false
+            };
+            if doomed {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// How long a temporary thumbnail file may survive an interrupted write.
+const TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// The media id and `mtime_ns` of a `{id}_{mtime}_{size}.jpg` cache file.
+fn thumb_key(name: &str) -> Option<(&str, i64)> {
+    let stem = name.strip_suffix(".jpg")?;
+    let (rest, _) = stem.rsplit_once('_')?;
+    let (id, mtime) = rest.rsplit_once('_')?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((id, mtime.parse().ok()?))
+}
+
+/// Whether a leftover temporary file is old enough to be swept.
+fn is_stale_temp(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > TEMP_MAX_AGE)
 }
 
 /// Sets a flag when dropped, so a decode whose request went away kills the
@@ -459,11 +513,32 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| format!("thumbnail task failed: {err}"))?
 }
 
+/// Remember the outcome of a job for the requests waiting behind it.
+///
+/// A request that was cancelled while its decode ran must not hand its
+/// cancellation to the waiters: they ask for the same thumbnail and are still
+/// there, so they get to try again.
+fn store_outcome(job: &mut Option<Outcome>, outcome: &Outcome, cancel: &AtomicBool) {
+    if !cancel.load(Ordering::Relaxed) {
+        *job = Some(outcome.clone());
+    }
+}
+
 /// Resolve a library-relative path to an absolute path inside `root_dir`.
 ///
 /// Rejects absolute paths, `..`/`.` components, NUL bytes and anything that
 /// resolves (via symlinks) outside the canonical library root.
 pub fn safe_resolve_original(root_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let root_canon = std::fs::canonicalize(root_dir)
+        .map_err(|err| format!("cannot resolve {}: {err}", root_dir.display()))?;
+    safe_resolve_from_canonical(&root_canon, rel_path)
+}
+
+/// Resolve a library-relative path against an already canonical library root.
+///
+/// Identical to [`safe_resolve_original`] but spares the `canonicalize` of the
+/// library root, which a ranged original resolves once per request.
+pub fn safe_resolve_from_canonical(root_canon: &Path, rel_path: &str) -> Result<PathBuf, String> {
     if rel_path.is_empty() {
         return Err("empty media path".to_owned());
     }
@@ -485,12 +560,10 @@ pub fn safe_resolve_original(root_dir: &Path, rel_path: &str) -> Result<PathBuf,
         }
     }
 
-    let root_canon = std::fs::canonicalize(root_dir)
-        .map_err(|err| format!("cannot resolve {}: {err}", root_dir.display()))?;
     let candidate = root_canon.join(relative);
     let resolved = std::fs::canonicalize(&candidate)
         .map_err(|err| format!("cannot resolve {}: {err}", candidate.display()))?;
-    if !resolved.starts_with(&root_canon) {
+    if !resolved.starts_with(root_canon) {
         return Err(format!("media path escapes the library: {rel_path}"));
     }
     Ok(resolved)
@@ -549,6 +622,70 @@ mod tests {
         assert!(safe_resolve_original(root, "/etc/passwd").is_err());
         assert!(safe_resolve_original(root, "").is_err());
         assert!(safe_resolve_original(root, "a\0b").is_err());
+    }
+
+    #[test]
+    fn a_cancelled_request_is_not_remembered_for_the_waiters() {
+        let job: Job = tokio::sync::Mutex::new(None);
+        let mut slot = job.try_lock().expect("the job is free");
+        let failure = Err("cancelled".to_owned());
+
+        store_outcome(&mut slot, &failure, &AtomicBool::new(true));
+        assert!(
+            slot.is_none(),
+            "the cancellation was stored for every waiter"
+        );
+
+        store_outcome(&mut slot, &failure, &AtomicBool::new(false));
+        assert!(slot.is_some(), "a real failure is remembered");
+    }
+
+    #[test]
+    fn prune_keeps_only_the_current_thumbnails() {
+        let dir = std::env::temp_dir().join(format!("diascope-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cache");
+        let cache = ThumbCache::new(&dir);
+        let write = |name: &str| std::fs::write(dir.join(name), "thumb").expect("write thumb");
+        for name in [
+            "kept_7_sm.jpg",
+            "kept_7_lg.jpg",
+            "edited_1_sm.jpg",
+            "deleted_1_sm.jpg",
+            "kept_7_sm.webp",
+            "kept_7_sm.jpg.tmp12-0",
+            "edited_1_sm.jpg.tmp12-1",
+        ] {
+            write(name);
+        }
+        let old = SystemTime::now() - 2 * TEMP_MAX_AGE;
+        let backdated = File::options()
+            .write(true)
+            .open(dir.join("edited_1_sm.jpg.tmp12-1"))
+            .expect("open temp file");
+        backdated.set_modified(old).expect("backdate temp file");
+        drop(backdated);
+
+        let live = HashMap::from([("kept".to_owned(), 7), ("edited".to_owned(), 2)]);
+        cache.prune(&live);
+
+        assert!(dir.join("kept_7_sm.jpg").exists(), "current grid thumbnail");
+        assert!(
+            dir.join("kept_7_lg.jpg").exists(),
+            "current lightbox thumbnail"
+        );
+        assert!(!dir.join("edited_1_sm.jpg").exists(), "stale mtime");
+        assert!(!dir.join("deleted_1_sm.jpg").exists(), "deleted media");
+        assert!(!dir.join("kept_7_sm.webp").exists(), "legacy webp");
+        assert!(
+            dir.join("kept_7_sm.jpg.tmp12-0").exists(),
+            "fresh temp file"
+        );
+        assert!(
+            !dir.join("edited_1_sm.jpg.tmp12-1").exists(),
+            "abandoned temp file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           diascope
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Private, folder-native photo and video gallery
 
@@ -84,6 +84,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Diascope.svg
 
 %changelog
+* Tue Dec 29 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.4-1
+- Keep the search field usable in small windows
+
 * Tue Dec 29 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.3-1
 - Bug fixes and small improvements
 * Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.2-1

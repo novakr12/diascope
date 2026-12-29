@@ -443,6 +443,46 @@ async fn nothing_flies_to_a_tile_that_is_gone() {
 }
 
 #[tokio::test]
+async fn tiles_are_multi_selected_by_click_and_shift_and_escape() {
+    let mut app = TestApp::with_photos(WINDOW);
+    let _ = app.update(Message::SelectTile(1, false, false));
+    assert_eq!(app.multi_selected, HashSet::from([1]));
+    assert_eq!(app.multi_anchor, Some(1));
+
+    let _ = app.update(Message::SelectTile(3, false, true));
+    assert_eq!(app.multi_selected, HashSet::from([1, 2, 3]));
+
+    let _ = app.update(Message::SelectTile(3, false, false));
+    assert_eq!(app.multi_selected, HashSet::from([1, 2]));
+
+    let _ = app.update(Message::Key(Key::Named(Named::Escape), Modifiers::empty()));
+    assert!(app.multi_selected.is_empty());
+    assert_eq!(app.multi_anchor, None);
+}
+
+#[tokio::test]
+async fn a_slideshow_steps_to_the_last_photo_and_stops_there() {
+    let mut app = TestApp::viewing(WINDOW, 0);
+    let _ = app.update(Message::ToggleSlideshow);
+    assert!(app.slideshow);
+
+    for index in 1..5 {
+        let _ = app.update(Message::SlideshowTick);
+        assert_eq!(app.viewer.as_ref().unwrap().index, index);
+        assert!(app.slideshow, "still running at {index}");
+    }
+
+    let _ = app.update(Message::SlideshowTick);
+    assert!(!app.slideshow, "a slideshow stops after the last photo");
+    assert_eq!(app.viewer.as_ref().unwrap().index, 4);
+
+    let _ = app.update(Message::ToggleSlideshow);
+    assert!(app.slideshow);
+    let _ = app.update(Message::ToggleSlideshow);
+    assert!(!app.slideshow);
+}
+
+#[tokio::test]
 async fn a_pinch_zooms_where_the_pointer_is() {
     let mut app = TestApp::viewing(WINDOW, 0);
     app.scale = 2.0;

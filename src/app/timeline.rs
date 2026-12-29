@@ -497,6 +497,37 @@ mod tests {
     }
 
     #[test]
+    fn year_anchors_are_one_per_year_and_go_down_the_page() {
+        let items = vec![
+            // Two days of 2025, one day each of 2024 and 2023, one undated photo.
+            item(1, 1_749_771_000, (4000, 3000)),
+            item(2, 1_749_771_000 - DAY, (3000, 4000)),
+            item(3, 1_704_067_200, (1920, 1080)),
+            item(4, 1_672_531_200, (1920, 1080)),
+            item(5, 0, (4000, 3000)),
+        ];
+        let timeline = Timeline::new(items, 1266.0, None);
+        let anchors = timeline.year_anchors();
+
+        let years: Vec<i64> = anchors.iter().map(|(year, _)| *year).collect();
+        assert_eq!(years, [2025, 2024, 2023], "{anchors:?}");
+        for pair in anchors.windows(2) {
+            assert!(pair[0].1 < pair[1].1, "{anchors:?}");
+        }
+        for (year, top) in &anchors {
+            let day = timeline
+                .days
+                .iter()
+                .find(|day| day.top == *top)
+                .expect("an anchor sits on the top of a day");
+            let taken_at = timeline.items[day.items.start].taken_at;
+            assert_eq!(super::super::format::year_of(taken_at), Some(*year));
+        }
+        assert_eq!(timeline.days.len(), 5, "four dated days and one undated");
+        assert_eq!(anchors.len(), 3, "the undated photo gets no anchor");
+    }
+
+    #[test]
     fn arrow_keys_move_between_rows() {
         let timeline = Timeline::new(library(300), 1266.0, None);
         for row in timeline.rows.windows(2) {

@@ -498,6 +498,112 @@ fn sql_err(err: rusqlite::Error) -> String {
 mod tests {
     use super::*;
 
+    fn sample_item(rel_path: &str, taken_at: i64) -> MediaItem {
+        let (folder, filename) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+        MediaItem {
+            id: media_id(rel_path),
+            rel_path: rel_path.to_owned(),
+            folder: folder.to_owned(),
+            filename: filename.to_owned(),
+            kind: MediaKind::Photo,
+            size_bytes: 512,
+            mtime_ns: 1,
+            taken_at,
+            width: 400,
+            height: 300,
+            orientation: 1,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            focal_length: None,
+            aperture: None,
+            exposure: None,
+            iso: None,
+            duration_ms: None,
+            blur_hex: None,
+        }
+    }
+
+    /// Two indexed rows: `sub/b.jpg` is the newer one.
+    fn two_items(db: &Db) -> [MediaItem; 2] {
+        let items = [
+            sample_item("a.jpg", 1_749_771_000),
+            sample_item("sub/b.jpg", 1_749_771_600),
+        ];
+        db.upsert_batch(&items).expect("upsert");
+        items
+    }
+
+    fn timeline_id(id: &str) -> u64 {
+        u64::from_str_radix(id, 16).expect("hex id")
+    }
+
+    #[test]
+    fn toggling_and_batching_stars_is_remembered() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let items = two_items(&db);
+        let (first, second) = (timeline_id(&items[0].id), timeline_id(&items[1].id));
+
+        assert!(db.starred_ids().expect("starred").is_empty());
+
+        assert!(
+            db.toggle_star(&items[0].id).expect("toggle"),
+            "an unstarred id becomes starred"
+        );
+        assert_eq!(db.starred_ids().expect("starred"), HashSet::from([first]));
+
+        assert!(
+            !db.toggle_star(&items[0].id).expect("toggle"),
+            "a starred id becomes unstarred"
+        );
+        assert!(db.starred_ids().expect("starred").is_empty());
+
+        db.set_starred(&[items[0].id.clone(), items[1].id.clone()], true)
+            .expect("star both");
+        assert_eq!(
+            db.starred_ids().expect("starred"),
+            HashSet::from([first, second])
+        );
+
+        db.set_starred(std::slice::from_ref(&items[0].id), false)
+            .expect("unstar one");
+        assert_eq!(db.starred_ids().expect("starred"), HashSet::from([second]));
+
+        db.set_starred(&[], true).expect("empty batch");
+        assert_eq!(db.starred_ids().expect("starred"), HashSet::from([second]));
+    }
+
+    #[test]
+    fn only_starred_media_is_listed_with_the_starred_filter() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let items = two_items(&db);
+        let starred_only = MediaQuery {
+            starred_only: true,
+            ..Default::default()
+        };
+
+        let page = db.query_media(&starred_only).expect("query");
+        assert!(page.items.is_empty(), "nothing is starred yet");
+        assert_eq!(
+            db.query_media(&MediaQuery::default())
+                .expect("query")
+                .items
+                .len(),
+            2
+        );
+
+        db.set_starred(std::slice::from_ref(&items[1].id), true)
+            .expect("star");
+        let page = db.query_media(&starred_only).expect("query");
+        assert_eq!(page.items.len(), 1, "only the starred item is listed");
+        assert_eq!(page.items[0].id, items[1].id);
+        assert!(!page.has_more);
+
+        let timeline = db.timeline(&starred_only).expect("timeline");
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].media_id(), items[1].id);
+    }
+
     pub(super) fn explain(sql: &str, params: impl Params) -> String {
         let db = Db::open_in_memory().expect("in-memory db");
         let reader = lock(&db.reader).expect("reader");

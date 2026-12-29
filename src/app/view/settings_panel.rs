@@ -4,6 +4,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
+use super::top_bar::MARKLESS_WINDOW;
 use super::{medium, rule, scroll_area, semibold, tip};
 use crate::app::theme::{self, Palette};
 use crate::app::{App, Message, format};
@@ -103,6 +104,7 @@ impl App {
         let library = column![
             heading("Library & Network", palette),
             watching,
+            (self.size.width < MARKLESS_WINDOW).then(|| self.rescan_row(palette)),
             self.share_port_row(palette),
         ]
         .spacing(10);
@@ -141,6 +143,28 @@ impl App {
             text("Share port").size(12.5).width(Length::Fill),
             tip(input, "Port for other devices on your network", palette),
             apply,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn rescan_row(&self, palette: Palette) -> Element<'_, Message> {
+        let label = if self.is_scanning {
+            "Scanning…"
+        } else {
+            "Rescan"
+        };
+        row![
+            text("Look for new photos")
+                .size(12.5)
+                .color(palette.muted)
+                .width(Length::Fill),
+            raised(
+                label,
+                palette,
+                (!self.is_scanning).then_some(Message::Rescan)
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -220,10 +244,14 @@ fn switch_row<'a>(
     .into()
 }
 
-fn raised<'a>(label: &'a str, palette: Palette, message: Message) -> Element<'a, Message> {
+fn raised<'a>(
+    label: &'a str,
+    palette: Palette,
+    message: impl Into<Option<Message>>,
+) -> Element<'a, Message> {
     button(text(label).size(12.5).font(medium()))
         .padding([7, 12])
         .style(theme::raised_button(palette))
-        .on_press(message)
+        .on_press_maybe(message.into())
         .into()
 }

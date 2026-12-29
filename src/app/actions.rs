@@ -469,7 +469,8 @@ impl App {
         let db = self.library.db.clone();
         let root = self.library.root_dir.clone();
         let hex_ids: Vec<String> = ids.into_iter().map(|id| format!("{id:016x}")).collect();
-        Task::perform(
+        let sending = self.notify("Sending to Dropline…");
+        let send = Task::perform(
             blocking(move || {
                 let mut paths = Vec::new();
                 for id in hex_ids {
@@ -482,7 +483,8 @@ impl App {
                 Ok(count)
             }),
             Message::DroplineSent,
-        )
+        );
+        Task::batch([sending, send])
     }
 
     pub(super) fn on_dropline_sent(&mut self, result: Result<usize, String>) -> Task<Message> {

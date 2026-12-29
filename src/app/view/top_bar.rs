@@ -10,7 +10,7 @@ use crate::app::theme;
 use crate::app::{App, Message, SEARCH_INPUT};
 
 const NAMELESS_WINDOW: f32 = 720.0;
-const MARKLESS_WINDOW: f32 = 560.0;
+pub(super) const MARKLESS_WINDOW: f32 = 560.0;
 const KINDS: [(&str, Option<MediaKind>); 3] = [
     ("All", None),
     ("Photos", Some(MediaKind::Photo)),
@@ -66,15 +66,16 @@ impl App {
             .on_press(Message::ToggleStarFilter);
             tip(btn, "Favorites", palette)
         };
+        let has_room = self.size.width >= MARKLESS_WINDOW;
         row![
             menu,
-            (self.size.width >= MARKLESS_WINDOW).then(|| self.brand()),
+            has_room.then(|| self.brand()),
             container(self.search_field()).width(Length::Fill),
             self.kind_switch(),
             starred,
-            self.rescan_button(),
+            has_room.then(|| self.rescan_button()),
             self.share_button(),
-            theme,
+            has_room.then_some(theme),
             settings,
         ]
         .spacing(8)
@@ -107,14 +108,14 @@ impl App {
     fn search_field(&self) -> Element<'_, Message> {
         let palette = self.palette();
         let has_room = self.size.width >= NAMELESS_WINDOW;
-        let narrow = self.size.width < MARKLESS_WINDOW && !self.search.is_empty();
+        let narrow = self.size.width < MARKLESS_WINDOW;
         let placeholder = if has_room {
             "Search photos, cameras…"
         } else {
             "Search"
         };
         let padding = if narrow {
-            Padding::from([8, 10]).right(30)
+            Padding::from([8, 10]).right(if self.search.is_empty() { 10 } else { 30 })
         } else {
             Padding::from([8, 34])
         };

@@ -257,11 +257,19 @@ pub fn send_via_dropline(paths: Vec<PathBuf>) -> Result<(), String> {
     cmd.arg("send")
         .args(&paths)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(drop)
-        .map_err(|err| format!("Could not launch Dropline: {err}"))
+        .stdout(Stdio::null());
+    dropline_result(cmd.output())
+}
+
+fn dropline_result(finished: std::io::Result<std::process::Output>) -> Result<(), String> {
+    let output = finished.map_err(|err| format!("Could not launch Dropline: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.trim().lines().last().unwrap_or("it stopped early");
+    let reason = reason.strip_prefix("error: ").unwrap_or(reason);
+    Err(format!("Dropline could not send: {reason}"))
 }
 
 pub fn copy_image_to_clipboard(path: PathBuf) -> Result<(), String> {
@@ -421,5 +429,23 @@ mod tests {
         );
         assert_eq!(answer("true"), Some(None));
         assert!(answer_of(Command::new("diascope-no-such-picker")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dropline_send_is_reported() {
+        let run = |script: &str| {
+            let mut shell = std::process::Command::new("sh");
+            dropline_result(shell.args(["-c", script]).output())
+        };
+        assert_eq!(run("exit 0"), Ok(()));
+        assert_eq!(
+            run("echo 'error: peer not found' >&2; exit 1"),
+            Err("Dropline could not send: peer not found".to_owned())
+        );
+        assert_eq!(
+            run("exit 1"),
+            Err("Dropline could not send: it stopped early".to_owned())
+        );
     }
 }

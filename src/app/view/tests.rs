@@ -88,18 +88,21 @@ async fn the_top_bar_works_in_every_window_size() {
             clicked_at(&app, size.width - 29.0, 27.0),
             ["ToggleSettingsPanel"]
         );
-        assert_eq!(clicked_at(&app, size.width - 71.0, 27.0), ["ToggleTheme"]);
     }
     let app = TestApp::with_photos(LARGE);
+    assert_eq!(clicked_at(&app, LARGE.width - 71.0, 27.0), ["ToggleTheme"]);
     assert_eq!(clicked(&app, "Share"), ["ToggleSharePanel"]);
     assert_eq!(clicked(&app, "Rescan"), ["Rescan"]);
-    let app = TestApp::with_photos(SMALL);
+    let mut app = TestApp::with_photos(SMALL);
     assert!(!shows(&app, "Share"));
     assert_eq!(
-        clicked_at(&app, SMALL.width - 113.0, 27.0),
+        clicked_at(&app, SMALL.width - 71.0, 27.0),
         ["ToggleSharePanel"]
     );
-    assert_eq!(clicked_at(&app, SMALL.width - 155.0, 27.0), ["Rescan"]);
+    let field = ui(&app).find(Id::new(SEARCH_INPUT)).unwrap().bounds();
+    assert!(field.width >= 60.0, "{}", field.width);
+    app.settings_open = true;
+    assert!(shows(&app, "Rescan"));
 }
 
 #[tokio::test]

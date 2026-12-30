@@ -39,13 +39,22 @@ a folder tree and a full-screen lightbox — from one binary and one bundled SQL
 
 ## Install
 
-Download from [Releases](https://github.com/novakr12/diascope/releases):
-
-- **Debian 12, Ubuntu 22.04 or newer**: `sudo apt install ./diascope_<version>_amd64.deb`
-- **Linux tarball**: extract `diascope-<version>-x86_64-linux.tar.gz` and install `usr/`
-- **Fedora (COPR) and Arch (AUR)**: see [`packaging/README.md`](packaging/README.md)
-- **Windows**: run `diascope-<version>-x86_64-setup.exe` or extract
-  `diascope-<version>-x86_64-portable.zip`
+- **Debian 12 / Ubuntu 22.04+ / Mint / Pop!_OS (APT)**:
+  ```bash
+  curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/novakr12.gpg
+  echo "deb [signed-by=/usr/share/keyrings/novakr12.gpg] https://novakr12.github.io/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/novakr12.list
+  sudo apt update && sudo apt install diascope
+  ```
+- **Arch / CachyOS / EndeavourOS / Manjaro (pacman)**:
+  ```bash
+  curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | sudo pacman-key --add -
+  sudo pacman-key --lsign-key "$(curl -fsSL https://novakr12.github.io/packages/pubkey.gpg | gpg --show-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+  printf '\n[novakr12]\nServer = https://novakr12.github.io/packages/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+  sudo pacman -Syu diascope
+  ```
+- **NixOS / Nix (Flake)**: `nix run github:novakr12/diascope` (or add `github:novakr12/diascope` as a flake input)
+- **Fedora (COPR)**: `sudo dnf copr enable novakr12/diascope && sudo dnf install diascope` (see [`packaging/README.md`](packaging/README.md))
+- **Direct downloads**: `.deb`, Linux `.tar.gz`, and Windows installer/portable `.zip` on [Releases](https://github.com/novakr12/diascope/releases)
 - **From source**: see [Build from source](#build-from-source)
 
 Install `ffmpeg` (with `ffplay` for the sound) too to see and play videos, and `heif-dec` from libheif

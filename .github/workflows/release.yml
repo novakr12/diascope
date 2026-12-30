@@ -142,7 +142,7 @@ jobs:
           chmod 600 ~/.config/copr
           copr-cli build-package "$COPR_PROJECT" --name diascope --nowait
 
-  packages:
+  packages-repo:
     name: Trigger shared APT & Arch repo rebuild
     needs: [meta, publish]
     if: ${{ (github.event_name == 'push' || inputs.publish == true) && vars.PACKAGES_REPO != '' }}

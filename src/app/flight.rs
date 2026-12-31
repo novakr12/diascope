@@ -78,6 +78,7 @@ impl Flight {
     }
 }
 
+// Downscale to FLIGHT_MAX_EDGE for the open/close zoom animation so huge photos stay smooth.
 pub fn handle_of(picture: &Picture) -> Handle {
     let (width, height) = picture.0.dimensions();
     let resized = if width.max(height) > FLIGHT_MAX_EDGE {

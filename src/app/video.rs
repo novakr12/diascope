@@ -20,6 +20,7 @@ const NEAR_THE_END_MS: u64 = 250;
 const RESIZE_PAUSE: Duration = Duration::from_millis(400);
 const SOUND_END: Duration = Duration::from_millis(500);
 const LATEST: Duration = Duration::from_secs(1);
+// Progressive ffmpeg decode shortcuts used when playback falls behind real time.
 const SHORTCUTS: [&[&str]; 2] = [
     &["-skip_loop_filter", "all", "-skip_frame", "noref"],
     &["-skip_loop_filter", "all", "-skip_frame", "nokey"],
@@ -110,6 +111,7 @@ impl VideoPlayer {
             self.stop();
             return Task::none();
         }
+        // Pressing play right at the end restarts the clip from the beginning.
         if self.duration_ms > 0 && self.position_ms + NEAR_THE_END_MS >= self.duration_ms {
             self.position_ms = 0;
         }

@@ -48,6 +48,7 @@ pub(super) fn walk(
         let Some(kind) = kind_for_path(path) else {
             continue;
         };
+        // Don't traverse directory symlinks, and ignore file symlinks pointing outside the library root.
         let metadata = if entry.path_is_symlink() {
             let target = fs::canonicalize(path);
             if target

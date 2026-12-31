@@ -75,6 +75,7 @@ async fn forward_scans(
 pub(super) async fn stream(
     State(state): State<AppState>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // Subscribe before reading initial stats so scan events during the query aren't missed.
     let live = BroadcastStream::new(state.pages().subscribe());
     let library = state.library();
     let stats = library.stats().await?;
@@ -97,6 +98,7 @@ fn scan_event(scanning: bool, stats: &LibraryStats) -> Event {
     )
 }
 
+// Sent when a slow client lags past the broadcast buffer so the UI knows to reload fully.
 pub(super) fn reload_event() -> Event {
     updated_event(usize::MAX, usize::MAX)
 }

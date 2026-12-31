@@ -47,6 +47,8 @@ mod touchpad {
         Some(pinches)
     }
 
+    // Windows reports touchpad pinches as WM_MOUSEWHEEL with MK_CONTROL set; distinguish them
+    // from real Ctrl+wheel by checking whether Ctrl is physically held on a whole 120-unit notch.
     pub fn factor_of(wparam: WPARAM, is_control_held: bool) -> Option<f32> {
         let distance = (wparam >> 16) as i16;
         let has_control = wparam & MK_CONTROL as usize != 0;

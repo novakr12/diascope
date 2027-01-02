@@ -274,7 +274,8 @@ async fn the_timeline_lists_what_the_pages_list() {
                 serde_json::json!([
                     item["id"],
                     item["taken_at"],
-                    item["mtime_ns"],
+                    item["mtime_ns"].as_i64().expect("time")
+                        + item["size_bytes"].as_i64().expect("size"),
                     item["width"],
                     item["height"],
                     duration
@@ -297,4 +298,30 @@ async fn an_unchanged_timeline_is_not_sent_again() {
     assert_eq!((unchanged.status, unchanged.body.len()), (304, 0));
     let other = fixture.get_with("/api/timeline?kind=photo", &again).await;
     assert_eq!(other.status, 200);
+}
+
+#[tokio::test]
+async fn error_responses_never_reveal_host_filesystem_paths() {
+    let fixture = Fixture::start().await;
+    let id = media_id(PHOTO_REL);
+    // Remove the file on disk without rescanning so the index still points at it.
+    std::fs::remove_file(fixture.root.join(PHOTO_REL)).expect("remove photo");
+
+    let root_text = fixture.root.display().to_string();
+    for url in [
+        format!("/api/original/{id}"),
+        format!("/api/thumb/{id}?size=lg"),
+    ] {
+        let response = fixture.get(&url).await;
+        assert!(
+            response.status == 404 || response.status == 500,
+            "{url}: {}",
+            response.status
+        );
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(
+            !body.contains(&root_text),
+            "{url} leaked host path in error body: {body}"
+        );
+    }
 }

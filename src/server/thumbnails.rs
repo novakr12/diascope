@@ -27,7 +27,13 @@ pub(super) async fn thumbnail(
 
     let library = state.library();
     let item = library.item(id).await?;
-    let etag = format!("\"{}-{}-{}\"", item.id, item.mtime_ns, size.suffix());
+    let etag = format!(
+        "\"{}-{}-{}-{}\"",
+        item.id,
+        item.mtime_ns,
+        item.size_bytes,
+        size.suffix()
+    );
     if is_current(&headers, &etag) {
         return Ok(not_modified(etag, cache_control));
     }

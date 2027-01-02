@@ -50,7 +50,8 @@ fn to_json(items: &[TimelineItem]) -> String {
             if index == 0 { "" } else { "," },
             item.media_id(),
             item.taken_at,
-            item.mtime_ns,
+            // An opaque version for the apps: an edit can keep the time and change only the size.
+            item.mtime_ns.wrapping_add_unsigned(item.size_bytes),
             item.width,
             item.height,
         );

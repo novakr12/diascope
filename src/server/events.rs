@@ -38,6 +38,7 @@ async fn forward_scans(
     thumbs: Arc<ThumbCache>,
     pages: broadcast::Sender<Event>,
 ) {
+    let mut pruned_startup = false;
     loop {
         match scans.recv().await {
             Ok(ScanEvent::Started) => {
@@ -59,7 +60,8 @@ async fn forward_scans(
                 if added > 0 || removed > 0 {
                     let _ = pages.send(updated_event(added, removed));
                 }
-                if removed > 0 {
+                if added > 0 || removed > 0 || !pruned_startup {
+                    pruned_startup = true;
                     let (db, thumbs) = (db.clone(), Arc::clone(&thumbs));
                     let _ = tokio::task::spawn_blocking(move || prune_thumbs(&db, &thumbs)).await;
                 }

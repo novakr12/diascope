@@ -36,7 +36,7 @@ pub async fn serve(mut config: Config) -> Result<(), String> {
         announce_share(&state).await;
     }
     if config.open_browser {
-        open_browser(&url);
+        open_browser(&browser_url(local));
     }
 
     tokio::select! {
@@ -67,6 +67,20 @@ async fn announce_share(state: &AppState) {
         }
         Err(err) => eprintln!("diascope: cannot share on the local network: {err}"),
     }
+}
+
+/// Turn a bound socket address into a URL a browser on any OS can connect to.
+/// Windows refuses connections to wildcard addresses like `0.0.0.0` or `[::]`.
+fn browser_url(local: std::net::SocketAddr) -> String {
+    if local.ip().is_unspecified() {
+        let host = if local.is_ipv6() {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        return format!("http://{host}:{}", local.port());
+    }
+    format!("http://{local}")
 }
 
 /// Best-effort launch of the default browser (used by `--open`).
@@ -117,5 +131,26 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_url;
+
+    #[test]
+    fn browser_url_maps_wildcard_hosts_to_loopback() {
+        assert_eq!(
+            browser_url("0.0.0.0:8420".parse().unwrap()),
+            "http://127.0.0.1:8420"
+        );
+        assert_eq!(
+            browser_url("[::]:8420".parse().unwrap()),
+            "http://[::1]:8420"
+        );
+        assert_eq!(
+            browser_url("192.168.1.5:8420".parse().unwrap()),
+            "http://192.168.1.5:8420"
+        );
     }
 }

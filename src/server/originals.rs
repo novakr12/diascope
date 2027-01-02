@@ -14,7 +14,6 @@ use tokio_util::io::ReaderStream;
 use super::error::{ApiError, run_blocking};
 use super::http_cache::{is_current, not_modified};
 use super::state::AppState;
-use crate::thumbs::safe_resolve_from_canonical;
 
 /// Chunk size used when streaming original files.
 const STREAM_CHUNK: usize = 256 * 1024;
@@ -29,13 +28,13 @@ pub(super) async fn original(
 ) -> Result<Response, ApiError> {
     let library = state.library();
     let item = library.item(id).await?;
-    let path =
-        run_blocking(move || safe_resolve_from_canonical(&library.canonical_root, &item.rel_path))
-            .await?;
+    let rel_path = item.rel_path.clone();
+    let path = run_blocking(move || library.resolve_original(&rel_path)).await?;
 
-    let mut file = File::open(&path)
-        .await
-        .map_err(|err| ApiError::not_found(format!("cannot open {}: {err}", path.display())))?;
+    let mut file = File::open(&path).await.map_err(|err| {
+        eprintln!("diascope: cannot open {}: {err}", path.display());
+        ApiError::not_found("media file not found")
+    })?;
     let metadata = file
         .metadata()
         .await

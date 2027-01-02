@@ -9,7 +9,7 @@ use tokio::task::AbortHandle;
 use super::events;
 use super::library::ActiveLibrary;
 use super::{build_shared_router, listener::SHARE_HOST};
-use crate::config::{Config, DEFAULT_SHARE_PORT, cache_dir_for_root, update_settings};
+use crate::config::{Config, DEFAULT_SHARE_PORT, cache_dir_for_root_in, update_settings};
 use crate::scanner::Scanner;
 use crate::share::{ShareHandle, ShareKey, ShareSession};
 use crate::thumbs::ThumbCache;
@@ -24,6 +24,8 @@ pub struct AppState {
     served: Arc<RwLock<Served>>,
     pages: broadcast::Sender<Event>,
     watch: Arc<AtomicBool>,
+    /// Optional explicit cache base (`--cache-dir` / `DIASCOPE_CACHE_DIR`).
+    cache_base: Option<PathBuf>,
     /// The optional LAN / Tailscale listener.
     share: ShareHandle,
     /// Preferred port for the LAN / Tailscale listener.
@@ -47,24 +49,21 @@ impl AppState {
     ///
     /// Must be called from inside a Tokio runtime.
     pub fn new(root_dir: impl Into<PathBuf>, scanner: Scanner, thumbs: Arc<ThumbCache>) -> Self {
-        let root_dir = root_dir.into();
-        let canonical_root = std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
-        Self::with_library(ActiveLibrary {
-            root_dir,
-            canonical_root,
-            db: scanner.db().clone(),
-            thumbs,
-            scanner,
-        })
+        Self::with_library(ActiveLibrary::from_parts(root_dir.into(), scanner, thumbs))
     }
 
     pub fn open(config: &Config) -> Result<Self, String> {
         if config.root_dir.is_file() {
             return Err(format!("{} is not a folder", config.root_dir.display()));
         }
-        let library = ActiveLibrary::open(config.root_dir.clone(), &config.cache_dir)?;
+        let library = ActiveLibrary::open(
+            config.root_dir.clone(),
+            &config.cache_dir,
+            config.cache_base.as_deref(),
+        )?;
         let state = Self {
             watch: Arc::new(AtomicBool::new(config.watch)),
+            cache_base: config.cache_base.clone(),
             share_port: Arc::new(AtomicU16::new(config.share_port)),
             share_key: Arc::new(Mutex::new(config.share_key.clone())),
             ..Self::with_library(library)
@@ -82,6 +81,7 @@ impl AppState {
             served: Arc::new(RwLock::new(Served { library, follower })),
             pages,
             watch: Arc::new(AtomicBool::new(false)),
+            cache_base: None,
             share: ShareHandle::default(),
             share_port: Arc::new(AtomicU16::new(DEFAULT_SHARE_PORT)),
             share_key: Arc::default(),
@@ -106,13 +106,14 @@ impl AppState {
     /// The folder gets its own index and thumbnail cache, is remembered for the
     /// next start and every open page is told to reload.
     pub async fn switch_library(&self, new_root: PathBuf) -> Result<(), String> {
+        let cache_base = self.cache_base.clone();
         let library = tokio::task::spawn_blocking(move || {
             let root = std::fs::canonicalize(&new_root).unwrap_or(new_root);
             if !root.is_dir() {
                 return Err(format!("{} is not a folder", root.display()));
             }
-            let cache_dir = cache_dir_for_root(&root);
-            ActiveLibrary::open(root, &cache_dir)
+            let cache_dir = cache_dir_for_root_in(cache_base.as_deref(), &root, false);
+            ActiveLibrary::open(root, &cache_dir, cache_base.as_deref())
         })
         .await
         .map_err(|err| format!("cannot open the folder: {err}"))??;

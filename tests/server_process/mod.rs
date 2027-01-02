@@ -23,6 +23,7 @@ impl ServerProcess {
             .env("DIASCOPE_CACHE_DIR", home.join("cache"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+            .env("XDG_DATA_HOME", home.join("data"))
             .env("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
             .stdout(Stdio::piped())
             .spawn()

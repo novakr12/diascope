@@ -119,6 +119,7 @@ fn a_file_or_a_broken_name_is_refused_as_library() {
             .arg(library)
             .env("DIASCOPE_CACHE_DIR", base.path().join("cache"))
             .env("XDG_CONFIG_HOME", base.path().join("config"))
+            .env("XDG_DATA_HOME", base.path().join("data"))
             .output()
             .expect("run diascope");
         let message = String::from_utf8_lossy(&answer.stderr);

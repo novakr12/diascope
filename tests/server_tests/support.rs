@@ -112,7 +112,7 @@ pub fn use_private_settings() {
     static PRIVATE: std::sync::Once = std::sync::Once::new();
     PRIVATE.call_once(|| {
         let home = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        for name in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+        for name in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
             let _ = std::fs::remove_dir_all(home.join(name));
             unsafe { std::env::set_var(name, home.join(name)) };
         }

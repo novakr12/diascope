@@ -49,7 +49,13 @@ pub async fn bind_with_fallback(
                     .unwrap_or(candidate);
                 return Ok((listener, bound));
             }
-            Err(err) if allow_fallback && err.kind() == io::ErrorKind::AddrInUse => {
+            Err(err)
+                if allow_fallback
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
                 last_error = format!("cannot bind {address}: {err}");
             }
             Err(err) => return Err(format!("cannot bind {address}: {err}")),

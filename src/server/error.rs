@@ -9,8 +9,12 @@ pub(super) struct ApiError {
 }
 
 impl ApiError {
-    pub(super) fn internal(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    /// Log `detail` on the server and return a generic 500 error so host
+    /// filesystem paths and internal details are never leaked to clients.
+    pub(super) fn internal(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        eprintln!("diascope: request failed: {detail}");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     }
 
     pub(super) fn not_found(message: impl Into<String>) -> Self {

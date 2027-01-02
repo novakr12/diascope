@@ -354,6 +354,12 @@ async fn a_photo_that_was_unreadable_is_read_again() {
 
 #[tokio::test]
 async fn dates_of_an_older_index_are_corrected_once_and_nothing_is_lost() {
+    for version in [0, 2] {
+        correct_an_older_index(version).await;
+    }
+}
+
+async fn correct_an_older_index(version: i64) {
     let sandbox = Sandbox::new();
     sandbox.write("a.png", png(1));
     sandbox.write("trip/b.png", png(2));
@@ -374,7 +380,10 @@ async fn dates_of_an_older_index_are_corrected_once_and_nothing_is_lost() {
     let older = rusqlite::Connection::open(sandbox.cache.join("library.sqlite"));
     older
         .expect("open index directly")
-        .execute_batch("UPDATE media SET taken_at = taken_at - 3600; PRAGMA user_version = 0;")
+        .execute_batch(&format!(
+            "UPDATE media SET taken_at = taken_at - 3600, exposure = '1/1 s';
+             PRAGMA user_version = {version};"
+        ))
         .expect("make an older index");
 
     let scanner = sandbox.scanner();
@@ -391,4 +400,112 @@ async fn dates_of_an_older_index_are_corrected_once_and_nothing_is_lost() {
 
     let summary = sandbox.scanner().scan_once().await.expect("scan again");
     assert_eq!((summary.added, summary.removed), (0, 0));
+}
+
+#[tokio::test]
+async fn favorites_follow_renamed_folders_and_photos() {
+    let sandbox = Sandbox::new();
+    sandbox.write("trip/a.png", png(1));
+    sandbox.write("trip/b.png", png(2));
+    let scanner = sandbox.scanner();
+    scanner.scan_once().await.expect("initial scan");
+
+    let old_a = diascope::db::media_id("trip/a.png");
+    let old_b = diascope::db::media_id("trip/b.png");
+    scanner.db().toggle_star(&old_a).expect("star a");
+    scanner.db().toggle_star(&old_b).expect("star b");
+
+    std::fs::rename(sandbox.root.join("trip"), sandbox.root.join("Trip 2026")).expect("rename");
+    scanner.scan_once().await.expect("rescan after rename");
+
+    let new_a = u64::from_str_radix(&diascope::db::media_id("Trip 2026/a.png"), 16).unwrap();
+    let new_b = u64::from_str_radix(&diascope::db::media_id("Trip 2026/b.png"), 16).unwrap();
+    let starred = scanner.db().starred_ids().expect("starred");
+    assert_eq!(starred, std::collections::HashSet::from([new_a, new_b]));
+}
+
+#[tokio::test]
+async fn favorites_have_moved_before_renamed_photos_are_stored() {
+    let sandbox = Sandbox::new();
+    sandbox.write("trip/a.png", png(1));
+    let scanner = sandbox.scanner();
+    scanner.scan_once().await.expect("initial scan");
+    let old = diascope::db::media_id("trip/a.png");
+    scanner.db().toggle_star(&old).expect("star");
+
+    std::fs::rename(sandbox.root.join("trip"), sandbox.root.join("Trip 2026")).expect("rename");
+    let index = rusqlite::Connection::open(sandbox.cache.join("library.sqlite")).expect("open");
+    index
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .expect("create trigger");
+    scanner.scan_once().await.expect_err("storing fails");
+
+    let new = u64::from_str_radix(&diascope::db::media_id("Trip 2026/a.png"), 16).unwrap();
+    let starred = || scanner.db().starred_ids().expect("starred");
+    assert_eq!(starred(), std::collections::HashSet::from([new]));
+    index.execute_batch("DROP TRIGGER refuse").expect("recover");
+    scanner.scan_once().await.expect("scan again");
+    assert_eq!(starred(), std::collections::HashSet::from([new]));
+}
+
+#[tokio::test]
+async fn edited_photo_with_preserved_mtime_gets_a_fresh_thumbnail() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.root.join("photo.png");
+    let wide = image::RgbImage::new(200, 100);
+    wide.save(&path).expect("write wide");
+    let original_mtime = std::fs::metadata(&path)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+
+    let scanner = sandbox.scanner();
+    scanner.scan_once().await.expect("first scan");
+    let first_item = scanner
+        .db()
+        .get_by_id(&diascope::db::media_id("photo.png"))
+        .expect("db")
+        .expect("item");
+    let thumbs = ThumbCache::new(sandbox.cache.join("thumbs"));
+    let (first_bytes, _) = thumbs
+        .get_or_generate(&sandbox.root, &first_item, ThumbSize::Sm)
+        .await
+        .expect("first thumb");
+    let first_img = image::load_from_memory(&first_bytes).expect("decode first");
+    assert!(first_img.width() > first_img.height());
+
+    // Replace with a taller image of different file size while preserving mtime.
+    let mut tall = image::RgbImage::new(100, 200);
+    for (x, y, px) in tall.enumerate_pixels_mut() {
+        *px = image::Rgb([(x * 3) as u8, (y * 5) as u8, ((x + y) * 7) as u8]);
+    }
+    tall.save(&path).expect("write tall");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(original_mtime)
+        .expect("preserve mtime");
+
+    let summary = scanner.scan_once().await.expect("second scan");
+    assert_eq!(summary.added, 1);
+    let second_item = scanner
+        .db()
+        .get_by_id(&diascope::db::media_id("photo.png"))
+        .expect("db")
+        .expect("item");
+    assert_eq!(second_item.mtime_ns, first_item.mtime_ns);
+    assert_ne!(second_item.size_bytes, first_item.size_bytes);
+
+    let (second_bytes, _) = thumbs
+        .get_or_generate(&sandbox.root, &second_item, ThumbSize::Sm)
+        .await
+        .expect("second thumb");
+    let second_img = image::load_from_memory(&second_bytes).expect("decode second");
+    assert!(
+        second_img.height() > second_img.width(),
+        "thumbnail must reflect the edited image even when mtime was preserved"
+    );
 }

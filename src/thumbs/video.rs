@@ -107,8 +107,22 @@ pub fn video_hw_accel() -> VideoHwAccel {
     VideoHwAccel::None
 }
 
-/// Latch a hardware path off for the rest of the process.
-pub fn mark_hw_accel_failed(accel: VideoHwAccel) {
+/// The `ffmpeg` arguments that let it pick a GPU decoder on its own, if the
+/// user allows that.
+pub fn auto_hw_accel() -> &'static [&'static str] {
+    if HW_ACCEL_ENABLED.load(Ordering::Relaxed) {
+        &["-hwaccel", "auto"]
+    } else {
+        &[]
+    }
+}
+
+/// Latch a hardware path off for the rest of the process if the errors of a
+/// run without a picture say that its device is broken.
+pub fn skip_broken_hw_accel(accel: VideoHwAccel, stderr: &str) {
+    if !is_device_init_failure(stderr) {
+        return;
+    }
     match accel {
         VideoHwAccel::Cuda => CUDA_FAILED.store(true, Ordering::Relaxed),
         VideoHwAccel::Vaapi => VAAPI_FAILED.store(true, Ordering::Relaxed),
@@ -118,20 +132,18 @@ pub fn mark_hw_accel_failed(accel: VideoHwAccel) {
 
 /// Whether a failed run never got as far as decoding, so the GPU path is
 /// broken here rather than merely unable to read this clip.
-fn is_device_init_failure(stderr: &str, accel: VideoHwAccel) -> bool {
+fn is_device_init_failure(stderr: &str) -> bool {
     let stderr = stderr.to_ascii_lowercase();
-    let hints: &[&str] = match accel {
-        VideoHwAccel::Cuda => &[
-            "cuda",
-            "libcuda",
-            "cannot load",
-            "no device",
-            "failed setup",
-        ],
-        VideoHwAccel::Vaapi => &["vaapi", "cannot load", "no device", "failed setup"],
-        VideoHwAccel::None => return false,
-    };
-    hints.iter().any(|hint| stderr.contains(hint))
+    // A codec the GPU cannot decode also prints "CUDA_ERROR_NO_DEVICE" and
+    // "Failed setup for format cuda", so those say nothing about the device.
+    [
+        "device creation failed",
+        "device setup failed",
+        "cannot load",
+        "no device available",
+    ]
+    .iter()
+    .any(|hint| stderr.contains(hint))
 }
 
 /// Decode one frame on the GPU and download the scaled thumbnail.
@@ -199,9 +211,7 @@ fn gpu_frame(
         // codec the GPU will not decode: the universal path below produces the
         // thumbnail anyway.
         Ok(output) => {
-            if is_device_init_failure(&String::from_utf8_lossy(&output.stderr), accel) {
-                mark_hw_accel_failed(accel);
-            }
+            skip_broken_hw_accel(accel, &String::from_utf8_lossy(&output.stderr));
             Ok(None)
         }
         Err(_) => Ok(None),
@@ -220,27 +230,21 @@ pub(super) fn frame(
     // resize the decoded NV12 surface on the GPU and download only the
     // thumbnail. `-noautorotate` keeps the rotation for the software tail of
     // the filter chain, which is where the display matrix is honoured.
-    if !cancel.load(Ordering::Relaxed)
-        && let Some(frame) = gpu_frame(source, size, cancel, video_hw_accel())?
-    {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    if let Some(frame) = gpu_frame(source, size, cancel, video_hw_accel())? {
         return Ok(Some(frame));
     }
 
     // Clips shorter than one second produce no frame at `-ss 1`, so retry at 0.
     for (seek, keyframe_only) in [("1", true), ("0", false)] {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         let mut cmd = Command::new("ffmpeg");
-        cmd.args([
-            "-loglevel",
-            "error",
-            "-y",
-            "-threads",
-            "2",
-            "-hwaccel",
-            "auto",
-        ]);
+        cmd.args(["-loglevel", "error", "-y", "-threads", "2"])
+            .args(auto_hw_accel());
         if keyframe_only {
             // Decode the keyframe before `seek` and nothing else: without this
             // an 8K clip decodes every frame up to the seek target, which is
@@ -341,6 +345,46 @@ mod tests {
         let card = card("a <b> & c.mp4", Some(2000));
         assert!(card.contains("a &lt;b&gt; &amp; c.mp4"));
         assert!(card.contains("0:02"));
+    }
+
+    #[test]
+    fn cancelled_frame_reports_interrupted_instead_of_frameless() {
+        let cancel = AtomicBool::new(true);
+        let result = frame(Path::new("clip.mp4"), ThumbSize::Sm, &cancel);
+        assert_eq!(
+            result.expect_err("cancelled").kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn only_a_broken_device_turns_the_gpu_off() {
+        let broken = [
+            "[CUDA @ 0x1] cu->cuInit(0) failed -> CUDA_ERROR_NO_DEVICE: no CUDA-capable device is \
+             detected\nDevice creation failed: -542398533.",
+            "[VAAPI @ 0x1] Failed to initialise VAAPI connection: -1 (unknown libva error).\n\
+             Device creation failed: -5.",
+            "[h264 @ 0x1] Cannot load libnvcuvid.so.1",
+            "[h264 @ 0x1] No device available for decoder: device type vaapi needed.",
+        ];
+        for stderr in broken {
+            assert!(is_device_init_failure(stderr), "{stderr}");
+        }
+        let unreadable = "[mjpeg @ 0x1] decoder->cvdl->cuvidCreateDecoder(&decoder->decoder, \
+             params) failed -> CUDA_ERROR_NO_DEVICE: no CUDA-capable device is detected\n\
+             [mjpeg @ 0x1] Failed setup for format cuda: hwaccel initialisation returned error.";
+        assert!(!is_device_init_failure(unreadable));
+        assert!(!is_device_init_failure(""), "a seek past the last frame");
+    }
+
+    #[test]
+    fn the_setting_turns_every_gpu_decoder_off() {
+        set_hw_accel_enabled(false);
+        let (path, arguments) = (video_hw_accel(), auto_hw_accel());
+        set_hw_accel_enabled(true);
+        assert_eq!(path, VideoHwAccel::None);
+        assert!(arguments.is_empty());
+        assert_eq!(auto_hw_accel(), ["-hwaccel", "auto"]);
     }
 
     #[test]

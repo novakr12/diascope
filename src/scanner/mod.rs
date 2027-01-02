@@ -9,7 +9,7 @@ mod metadata;
 mod walk;
 mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ use walk::{
     walk,
 };
 
-use crate::db::{Db, Fingerprints, LibraryStats, MediaItem, MediaKind};
+use crate::db::{Db, LibraryStats, MediaItem, MediaKind, ScanFingerprints, media_id};
 
 /// File extensions treated as photos (case-insensitive, without the dot).
 pub const PHOTO_EXTENSIONS: &[&str] = &[
@@ -90,6 +90,7 @@ pub struct Scanner {
 struct Shared {
     db: Db,
     root_dir: PathBuf,
+    excluded_dirs: Vec<PathBuf>,
     events: broadcast::Sender<ScanEvent>,
     scanning: AtomicBool,
     turn: Mutex<()>,
@@ -97,17 +98,35 @@ struct Shared {
     filled_root: Mutex<Option<FolderId>>,
     foreign_version: Mutex<i64>,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    watched_root: Mutex<Option<(PathBuf, FolderId)>>,
+    event_root: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Scanner {
     /// Create a scanner for `root_dir` writing into `db`.
     pub fn new(db: Db, root_dir: impl Into<PathBuf>) -> Self {
+        Self::with_excluded_dirs(db, root_dir, std::iter::empty())
+    }
+
+    /// Create a scanner for `root_dir`, skipping any paths inside `excluded`
+    /// (typically Diascope's own cache directory if it happens to sit inside the
+    /// library tree).
+    pub fn with_excluded_dirs(
+        db: Db,
+        root_dir: impl Into<PathBuf>,
+        excluded: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
         let (events, _) = broadcast::channel(64);
         let foreign_version = Mutex::new(db.foreign_version().unwrap_or_default());
+        let excluded_dirs = excluded
+            .into_iter()
+            .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir))
+            .collect();
         Self {
             shared: Arc::new(Shared {
                 db,
                 root_dir: root_dir.into(),
+                excluded_dirs,
                 events,
                 scanning: AtomicBool::new(false),
                 turn: Mutex::new(()),
@@ -115,6 +134,8 @@ impl Scanner {
                 filled_root: Mutex::default(),
                 foreign_version,
                 watcher: Mutex::new(None),
+                watched_root: Mutex::new(None),
+                event_root: Arc::new(Mutex::new(None)),
             }),
         }
     }
@@ -170,6 +191,7 @@ impl Shared {
     fn scan_changes(&self, paths: Option<Vec<PathBuf>>) -> Result<(), String> {
         let turn = lock_unpoisoned(&self.turn);
         let root = self.canonical_root()?;
+        self.ensure_watched(&root, false);
         let paths = paths.map_or_else(|| vec![root.clone()], outermost);
         self.watch_again(&paths);
         if paths.contains(&root)
@@ -181,12 +203,12 @@ impl Shared {
 
         let mut listings = Listings::new();
         let mut starts = Vec::new();
-        let mut known = Fingerprints::new();
+        let mut known = ScanFingerprints::new();
         for path in paths {
             let Some(rel_path) = rel_path_of(&root, &path) else {
                 continue;
             };
-            let rows = self.db.fingerprints_under(&rel_path)?;
+            let rows = self.db.scan_fingerprints_under(&rel_path)?;
             if rows.is_empty() || is_listed(&path, &mut listings) {
                 starts.push(path);
             }
@@ -200,8 +222,9 @@ impl Shared {
         let busy = ScanFlagGuard::raise(&self.scanning);
         let _ = self.events.send(ScanEvent::Started);
         let changed = self.canonical_root().and_then(|root| {
+            self.ensure_watched(&root, true);
             self.has_links.store(false, Ordering::SeqCst);
-            let known = self.db.existing_fingerprints()?;
+            let known = self.db.scan_fingerprints()?;
             self.reindex(&root, std::slice::from_ref(&root), known)
         });
         drop(busy);
@@ -238,28 +261,35 @@ impl Shared {
         &self,
         root: &Path,
         starts: &[PathBuf],
-        mut known: Fingerprints,
+        mut known: ScanFingerprints,
     ) -> Result<(usize, usize), String> {
         let folder = root_id(root)?;
         let mut found = false;
         let mut changed = Vec::new();
+        let mut added_indices = Vec::new();
         let mut unreadable = HashSet::new();
         for start in starts {
-            let has_links = walk(root, start, &mut unreadable, |file| {
+            let has_links = walk(root, start, &self.excluded_dirs, &mut unreadable, |file| {
                 found = true;
-                let fingerprint = (file.size_bytes, file.mtime_ns);
-                if known.remove(&file.rel_path) != Some(fingerprint) {
-                    changed.push(file);
+                let fingerprint = (file.size_bytes, file.mtime_ns, true);
+                match known.remove(&file.rel_path) {
+                    Some(existing) if existing == fingerprint => {}
+                    Some(_) => changed.push(file),
+                    None => {
+                        added_indices.push(changed.len());
+                        changed.push(file);
+                    }
                 }
             });
             self.has_links.fetch_or(has_links, Ordering::SeqCst);
         }
-        let gone: Vec<String> = known
-            .into_keys()
-            .filter(|rel_path| {
+        let gone: Vec<(String, u64, i64)> = known
+            .into_iter()
+            .filter(|(rel_path, _)| {
                 let mut paths = Path::new(rel_path).ancestors();
                 !paths.any(|path| unreadable.contains(path))
             })
+            .map(|(rel_path, (size_bytes, mtime_ns, _))| (rel_path, size_bytes, mtime_ns))
             .collect();
         if !self.has_library(root, folder, found)? && !gone.is_empty() {
             return Err(format!(
@@ -269,9 +299,13 @@ impl Shared {
             ));
         }
 
+        let renames = match_renames(&gone, &changed, &added_indices);
+        // Once stored, a renamed file no longer counts as added and its star could not follow.
+        self.db.move_stars(&renames)?;
         self.store(root, &changed)?;
-        self.db.remove_paths(&gone)?;
-        Ok((changed.len(), gone.len()))
+        let gone_paths: Vec<String> = gone.into_iter().map(|(rel_path, _, _)| rel_path).collect();
+        self.db.remove_paths(&gone_paths)?;
+        Ok((changed.len(), gone_paths.len()))
     }
 
     fn has_library(&self, root: &Path, folder: FolderId, found: bool) -> Result<bool, String> {
@@ -313,7 +347,7 @@ impl Shared {
         })
     }
 
-    fn store_batches(&self, items: Receiver<MediaItem>) -> Result<(), String> {
+    fn store_batches(&self, items: Receiver<(MediaItem, bool)>) -> Result<(), String> {
         let mut batch = Vec::new();
         let mut interval = STORE_INTERVAL;
         let mut stored_at = Instant::now();
@@ -321,15 +355,55 @@ impl Shared {
             batch.push(item);
             if batch.len() >= STORE_BATCH || stored_at.elapsed() >= interval {
                 let started = Instant::now();
-                self.db.upsert_batch(&batch)?;
+                self.db.upsert_scanned_batch(&batch)?;
                 let _ = self.events.send(ScanEvent::Stored { added: batch.len() });
                 batch.clear();
                 stored_at = Instant::now();
                 interval = STORE_INTERVAL.max((stored_at - started) * 4);
             }
         }
-        self.db.upsert_batch(&batch)
+        self.db.upsert_scanned_batch(&batch)
     }
+}
+
+/// Match removed rows to newly added files that share a unique
+/// `(size_bytes, mtime_ns)` fingerprint so favorites survive renames and moves.
+fn match_renames(
+    gone: &[(String, u64, i64)],
+    changed: &[FoundFile],
+    added_indices: &[usize],
+) -> Vec<(String, String)> {
+    if gone.is_empty() || added_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut removed_by_fp: HashMap<(u64, i64), Option<&str>> = HashMap::new();
+    for (rel_path, size_bytes, mtime_ns) in gone {
+        if *mtime_ns == 0 {
+            continue;
+        }
+        removed_by_fp
+            .entry((*size_bytes, *mtime_ns))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(rel_path.as_str()));
+    }
+    let mut added_by_fp: HashMap<(u64, i64), Option<&str>> = HashMap::new();
+    for &idx in added_indices {
+        let file = &changed[idx];
+        if file.mtime_ns == 0 {
+            continue;
+        }
+        added_by_fp
+            .entry((file.size_bytes, file.mtime_ns))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(file.rel_path.as_str()));
+    }
+    let mut renames = Vec::new();
+    for (fp, old_slot) in removed_by_fp {
+        if let (Some(old_rel), Some(Some(new_rel))) = (old_slot, added_by_fp.get(&fp)) {
+            renames.push((media_id(old_rel), media_id(new_rel)));
+        }
+    }
+    renames
 }
 
 fn root_id(root: &Path) -> Result<FolderId, String> {

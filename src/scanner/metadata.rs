@@ -17,7 +17,7 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// make the scan allocate without bound.
 const MAX_MOOV_BYTES: u64 = 16 << 20;
 
-pub(super) fn build_item(root: &Path, file: &FoundFile) -> MediaItem {
+pub(super) fn build_item(root: &Path, file: &FoundFile) -> (MediaItem, bool) {
     let rel_path = file.rel_path.as_str();
     let (folder, filename) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
     let mut item = MediaItem {
@@ -44,18 +44,19 @@ pub(super) fn build_item(root: &Path, file: &FoundFile) -> MediaItem {
     };
 
     let path = root.join(rel_path);
+    let mut probed = true;
     match file.kind {
         MediaKind::Photo => enrich_photo(&mut item, &path),
-        MediaKind::Video => {
-            if let Some(probe) = ffprobe(&path) {
-                apply_probe(&mut item, &probe);
-            }
-        }
+        MediaKind::Video => match ffprobe_outcome(&path) {
+            ProbeOutcome::Ok(probe) => apply_probe(&mut item, &probe),
+            ProbeOutcome::Rejected => {}
+            ProbeOutcome::Unavailable => probed = false,
+        },
     }
     if item.width == 0 && File::open(&path).is_err() {
         item.mtime_ns = 0;
     }
-    item
+    (item, probed)
 }
 
 fn wall_clock_time(unix_seconds: i64) -> i64 {
@@ -101,7 +102,11 @@ fn probe_dimensions(path: &Path) -> (u32, u32) {
 
 fn read_exif(path: &Path) -> Option<Exif> {
     let mut reader = BufReader::new(File::open(path).ok()?);
-    ExifReader::new().read_from_container(&mut reader).ok()
+    ExifReader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut reader)
+        .or_else(|err| err.distill_partial_result(|_| {}))
+        .ok()
 }
 
 fn apply_exif(item: &mut MediaItem, exif: &Exif) {
@@ -132,13 +137,7 @@ fn apply_exif(item: &mut MediaItem, exif: &Exif) {
         .map(|value| format!("f/{}", fmt_decimal(value, 1)));
     item.exposure = number(Tag::ExposureTime)
         .filter(|value| *value > 0.0)
-        .map(|value| {
-            if value >= 1.0 {
-                format!("{} s", fmt_decimal(value, 2))
-            } else {
-                format!("1/{} s", (1.0 / value).round() as u64)
-            }
-        });
+        .map(format_exposure);
     item.iso = field(Tag::PhotographicSensitivity).and_then(|field| match &field.value {
         ExifValue::Short(items) => items.first().map(|value| u32::from(*value)),
         ExifValue::Long(items) => items.first().copied(),
@@ -176,6 +175,14 @@ fn rational_value(value: &ExifValue) -> Option<f64> {
         ExifValue::Short(items) => items.first().map(|item| f64::from(*item)),
         ExifValue::Long(items) => items.first().map(|item| f64::from(*item)),
         _ => None,
+    }
+}
+
+fn format_exposure(value: f64) -> String {
+    if value >= 0.3 {
+        format!("{} s", fmt_decimal(value, 2))
+    } else {
+        format!("1/{} s", (1.0 / value).round() as u64)
     }
 }
 
@@ -221,7 +228,7 @@ fn exif_datetime_to_unix(raw: &str) -> Option<i64> {
 
     let days = days_from_civil(year, month, day);
     let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    (seconds > 0).then_some(seconds)
+    Some(seconds)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
@@ -468,8 +475,17 @@ fn is_sideways(video: &Json) -> bool {
         .is_some_and(|degrees| matches!(normalize_rotation(degrees.round() as i32), 90 | 270))
 }
 
-fn ffprobe(path: &Path) -> Option<Json> {
-    let mut cmd = Command::new("ffprobe");
+#[derive(Debug)]
+enum ProbeOutcome {
+    Ok(Json),
+    /// `ffprobe` ran and rejected the file as corrupt or unsupported.
+    Rejected,
+    /// `ffprobe` could not be launched (missing) or timed out.
+    Unavailable,
+}
+
+fn ffprobe_with(program: &str, path: &Path, timeout: Duration) -> ProbeOutcome {
+    let mut cmd = Command::new(program);
     cmd.args([
         "-v",
         "error",
@@ -480,11 +496,28 @@ fn ffprobe(path: &Path) -> Option<Json> {
     ])
     .arg(path);
 
-    let output = run_command_with_timeout(cmd, FFPROBE_TIMEOUT).ok()?;
+    let output = match run_command_with_timeout(cmd, timeout) {
+        Ok(output) => output,
+        Err(_) => return ProbeOutcome::Unavailable,
+    };
     if !output.status.success() {
-        return None;
+        return ProbeOutcome::Rejected;
     }
-    serde_json::from_slice(&output.stdout).ok()
+    match serde_json::from_slice(&output.stdout) {
+        Ok(json) => ProbeOutcome::Ok(json),
+        Err(_) => ProbeOutcome::Rejected,
+    }
+}
+
+fn ffprobe_outcome(path: &Path) -> ProbeOutcome {
+    ffprobe_with("ffprobe", path, FFPROBE_TIMEOUT)
+}
+
+fn ffprobe(path: &Path) -> Option<Json> {
+    match ffprobe_outcome(path) {
+        ProbeOutcome::Ok(json) => Some(json),
+        ProbeOutcome::Rejected | ProbeOutcome::Unavailable => None,
+    }
 }
 
 fn json_u32(value: &Json) -> u32 {
@@ -526,7 +559,7 @@ mod tests {
             size_bytes: 5,
             mtime_ns: -1,
         };
-        build_item(Path::new("/nonexistent"), &file)
+        build_item(Path::new("/nonexistent"), &file).0
     }
 
     fn with_exif(fields: &[(Tag, ExifValue)]) -> MediaItem {
@@ -655,8 +688,74 @@ mod tests {
             exif_datetime_to_unix("2024:05:17 10:11:12"),
             Some(1_715_940_672)
         );
-        assert_eq!(exif_datetime_to_unix("1970:01:01 00:00:00"), None);
+        assert_eq!(exif_datetime_to_unix("1970:01:01 00:00:00"), Some(0));
+        let pre_epoch = exif_datetime_to_unix("1965:03:04 12:00:00").expect("pre-1970 date");
+        assert!(pre_epoch < 0);
+        assert_eq!(exif_datetime_to_unix("0000:00:00 00:00:00"), None);
         assert_eq!(exif_datetime_to_unix("garbage"), None);
+    }
+
+    #[test]
+    fn formats_exposure_times_accurately() {
+        assert_eq!(format_exposure(2.0), "2 s");
+        assert_eq!(format_exposure(1.0), "1 s");
+        assert_eq!(format_exposure(0.8), "0.8 s");
+        assert_eq!(format_exposure(0.6), "0.6 s");
+        assert_eq!(format_exposure(0.3), "0.3 s");
+        assert_eq!(format_exposure(0.25), "1/4 s");
+        assert_eq!(format_exposure(1.0 / 250.0), "1/250 s");
+    }
+
+    #[test]
+    fn partial_exif_with_trailing_error_still_keeps_valid_fields() {
+        // Construct a minimal JPEG with an EXIF APP1 block containing valid
+        // DateTimeOriginal and Model fields, followed by a truncated entry.
+        let mut tiff = Vec::new();
+        // Big-endian TIFF header, IFD0 at offset 8.
+        tiff.extend_from_slice(b"MM\x00\x2a\x00\x00\x00\x08");
+        // IFD0: 2 entries (Model = "TestCam\0", plus a truncated entry pointing past EOF).
+        tiff.extend_from_slice(&2u16.to_be_bytes());
+        // Entry 1: Tag::Model (0x0110), ASCII (2), count 8, offset 38.
+        tiff.extend_from_slice(&0x0110u16.to_be_bytes());
+        tiff.extend_from_slice(&2u16.to_be_bytes());
+        tiff.extend_from_slice(&8u32.to_be_bytes());
+        tiff.extend_from_slice(&38u32.to_be_bytes());
+        // Entry 2: Tag::ImageDescription (0x010e), ASCII (2), count 999 (truncated!), offset 500.
+        tiff.extend_from_slice(&0x010eu16.to_be_bytes());
+        tiff.extend_from_slice(&2u16.to_be_bytes());
+        tiff.extend_from_slice(&999u32.to_be_bytes());
+        tiff.extend_from_slice(&500u32.to_be_bytes());
+        // Next IFD offset: 0.
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+        // Offset 38: "TestCam\0"
+        tiff.extend_from_slice(b"TestCam\0");
+
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        let app1_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let path =
+            std::env::temp_dir().join(format!("diascope-partial-exif-{}.jpg", std::process::id()));
+        std::fs::write(&path, &jpeg).expect("write jpeg");
+        let exif = read_exif(&path).expect("partial exif should still be recovered");
+        let _ = std::fs::remove_file(&path);
+        let mut item = blank_item(MediaKind::Photo);
+        apply_exif(&mut item, &exif);
+        assert_eq!(item.camera_model.as_deref(), Some("TestCam"));
+    }
+
+    #[test]
+    fn missing_ffprobe_is_marked_unavailable() {
+        let outcome = ffprobe_with(
+            "diascope-nonexistent-ffprobe-binary",
+            Path::new("clip.mp4"),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(outcome, ProbeOutcome::Unavailable));
     }
 
     #[test]

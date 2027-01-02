@@ -26,7 +26,9 @@ pub(crate) use heif::dimensions as heif_dimensions;
 use photo::Photo;
 pub(crate) use photo::is_heif;
 pub use video::SQUARE_PIXELS;
-pub use video::{VideoHwAccel, mark_hw_accel_failed, set_hw_accel_enabled, video_hw_accel};
+pub use video::{
+    VideoHwAccel, auto_hw_accel, set_hw_accel_enabled, skip_broken_hw_accel, video_hw_accel,
+};
 
 /// MIME type of generated thumbnails.
 pub const JPEG_MIME: &str = "image/jpeg";
@@ -117,9 +119,10 @@ impl ThumbCache {
     /// Cache file path for `item` at `size` (the file may not exist yet).
     pub fn thumb_path(&self, item: &MediaItem, size: ThumbSize) -> PathBuf {
         self.cache_dir.join(format!(
-            "{}_{}_{}.jpg",
+            "{}_{}_{}_{}.jpg",
             item.id,
             item.mtime_ns,
+            item.size_bytes,
             size.suffix()
         ))
     }
@@ -261,11 +264,11 @@ impl ThumbCache {
 
     /// Delete every cached file that the index no longer asks for.
     ///
-    /// `live` maps each indexed media id to its current `mtime_ns`: thumbnails
-    /// of edited files, of deleted files and the legacy WebP files go, and
-    /// temporary files left behind by an interrupted write are swept once they
-    /// are an hour old.
-    pub fn prune(&self, live: &HashMap<String, i64>) {
+    /// `live` maps each indexed media id to its current `(size_bytes, mtime_ns)`:
+    /// thumbnails of edited files, of deleted files, legacy WebP/mtime-only
+    /// files go, and temporary files left behind by an interrupted write are
+    /// swept once they are an hour old.
+    pub fn prune(&self, live: &HashMap<String, (u64, i64)>) {
         let entries = std::fs::read_dir(&self.cache_dir).into_iter().flatten();
         for entry in entries.flatten() {
             let Ok(name) = entry.file_name().into_string() else {
@@ -275,7 +278,10 @@ impl ThumbCache {
             let doomed = if name.ends_with(".webp") {
                 true
             } else if name.ends_with(".jpg") {
-                thumb_key(&name).is_some_and(|(id, mtime)| live.get(id) != Some(&mtime))
+                match thumb_key(&name) {
+                    Some((id, size_bytes, mtime)) => live.get(id) != Some(&(size_bytes, mtime)),
+                    None => is_legacy_thumb_name(&name),
+                }
             } else if name.contains(".tmp") {
                 is_stale_temp(&path)
             } else {
@@ -326,15 +332,31 @@ impl ThumbCache {
 /// How long a temporary thumbnail file may survive an interrupted write.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
-/// The media id and `mtime_ns` of a `{id}_{mtime}_{size}.jpg` cache file.
-fn thumb_key(name: &str) -> Option<(&str, i64)> {
+/// The media id, `size_bytes` and `mtime_ns` of a `{id}_{mtime}_{size_bytes}_{suffix}.jpg`
+/// cache file.
+fn thumb_key(name: &str) -> Option<(&str, u64, i64)> {
     let stem = name.strip_suffix(".jpg")?;
     let (rest, _) = stem.rsplit_once('_')?;
+    let (rest, size_bytes) = rest.rsplit_once('_')?;
     let (id, mtime) = rest.rsplit_once('_')?;
     if id.is_empty() {
         return None;
     }
-    Some((id, mtime.parse().ok()?))
+    Some((id, size_bytes.parse().ok()?, mtime.parse().ok()?))
+}
+
+/// Whether `name` matches the older `{id}_{mtime}_{suffix}.jpg` format.
+fn is_legacy_thumb_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    let Some((rest, _)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    let Some((id, mtime)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    !id.is_empty() && mtime.parse::<i64>().is_ok()
 }
 
 /// Whether a leftover temporary file is old enough to be swept.
@@ -528,7 +550,10 @@ impl Task {
             return None;
         }
         let frame = video::frame(path, self.size, &self.cancel);
-        if matches!(frame, Ok(None)) && File::open(path).is_ok() {
+        if matches!(frame, Ok(None))
+            && !self.cancel.load(Ordering::Relaxed)
+            && File::open(path).is_ok()
+        {
             lock_unpoisoned(&self.frameless).insert(self.dest.clone());
         }
         frame.ok().flatten()
@@ -683,41 +708,55 @@ mod tests {
         let cache = ThumbCache::new(&dir);
         let write = |name: &str| std::fs::write(dir.join(name), "thumb").expect("write thumb");
         for name in [
+            "kept_7_100_sm.jpg",
+            "kept_7_100_lg.jpg",
             "kept_7_sm.jpg",
-            "kept_7_lg.jpg",
-            "edited_1_sm.jpg",
-            "deleted_1_sm.jpg",
+            "edited_1_100_sm.jpg",
+            "resized_7_50_sm.jpg",
+            "deleted_1_100_sm.jpg",
             "kept_7_sm.webp",
-            "kept_7_sm.jpg.tmp12-0",
-            "edited_1_sm.jpg.tmp12-1",
+            "kept_7_100_sm.jpg.tmp12-0",
+            "edited_1_100_sm.jpg.tmp12-1",
         ] {
             write(name);
         }
         let old = SystemTime::now() - 2 * TEMP_MAX_AGE;
         let backdated = File::options()
             .write(true)
-            .open(dir.join("edited_1_sm.jpg.tmp12-1"))
+            .open(dir.join("edited_1_100_sm.jpg.tmp12-1"))
             .expect("open temp file");
         backdated.set_modified(old).expect("backdate temp file");
         drop(backdated);
 
-        let live = HashMap::from([("kept".to_owned(), 7), ("edited".to_owned(), 2)]);
+        let live = HashMap::from([
+            ("kept".to_owned(), (100, 7)),
+            ("edited".to_owned(), (100, 2)),
+            ("resized".to_owned(), (200, 7)),
+        ]);
         cache.prune(&live);
 
-        assert!(dir.join("kept_7_sm.jpg").exists(), "current grid thumbnail");
         assert!(
-            dir.join("kept_7_lg.jpg").exists(),
+            dir.join("kept_7_100_sm.jpg").exists(),
+            "current grid thumbnail"
+        );
+        assert!(
+            dir.join("kept_7_100_lg.jpg").exists(),
             "current lightbox thumbnail"
         );
-        assert!(!dir.join("edited_1_sm.jpg").exists(), "stale mtime");
-        assert!(!dir.join("deleted_1_sm.jpg").exists(), "deleted media");
+        assert!(!dir.join("kept_7_sm.jpg").exists(), "legacy mtime-only");
+        assert!(!dir.join("edited_1_100_sm.jpg").exists(), "stale mtime");
+        assert!(
+            !dir.join("resized_7_50_sm.jpg").exists(),
+            "stale size with preserved mtime"
+        );
+        assert!(!dir.join("deleted_1_100_sm.jpg").exists(), "deleted media");
         assert!(!dir.join("kept_7_sm.webp").exists(), "legacy webp");
         assert!(
-            dir.join("kept_7_sm.jpg.tmp12-0").exists(),
+            dir.join("kept_7_100_sm.jpg.tmp12-0").exists(),
             "fresh temp file"
         );
         assert!(
-            !dir.join("edited_1_sm.jpg.tmp12-1").exists(),
+            !dir.join("edited_1_100_sm.jpg.tmp12-1").exists(),
             "abandoned temp file"
         );
         let _ = std::fs::remove_dir_all(&dir);

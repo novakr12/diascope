@@ -85,7 +85,7 @@ fn searchable(item: &MediaItem) -> [&str; 5] {
 fn expected(items: &[MediaItem], query: &MediaQuery) -> Vec<String> {
     let folder = query.folder.as_deref().unwrap_or("");
     let prefix = format!("{folder}/");
-    let term = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let term = query.q.as_deref().unwrap_or("").trim().to_lowercase();
     let mut hits: Vec<&MediaItem> = items
         .iter()
         .filter(|item| {
@@ -98,7 +98,7 @@ fn expected(items: &[MediaItem], query: &MediaQuery) -> Vec<String> {
             if !term.is_empty()
                 && !searchable(item)
                     .iter()
-                    .any(|field| field.to_ascii_lowercase().contains(&term))
+                    .any(|field| field.to_lowercase().contains(&term))
             {
                 return false;
             }
@@ -177,6 +177,7 @@ fn a_timeline_item_has_what_a_grid_needs() {
         id: u64::from_str_radix(&video.id, 16).expect("hexadecimal id"),
         taken_at: 100,
         mtime_ns: -7,
+        size_bytes: video.size_bytes,
         width: 4000,
         height: 3000,
         is_video: true,

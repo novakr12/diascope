@@ -17,9 +17,17 @@ pub(super) struct FoundFile {
     pub mtime_ns: i64,
 }
 
+pub(super) fn is_excluded(root: &Path, path: &Path, excluded: &[PathBuf]) -> bool {
+    path != root
+        && excluded
+            .iter()
+            .any(|dir| dir != root && dir.starts_with(root) && path.starts_with(dir))
+}
+
 pub(super) fn walk(
     root: &Path,
     start: &Path,
+    excluded: &[PathBuf],
     unreadable: &mut HashSet<PathBuf>,
     mut visit: impl FnMut(FoundFile),
 ) -> bool {
@@ -33,7 +41,13 @@ pub(super) fn walk(
         .follow_links(false)
         .follow_root_links(false)
         .into_iter()
-        .filter_entry(|entry| entry.path() == root || !is_hidden(entry.file_name()));
+        .filter_entry(|entry| {
+            let path = entry.path();
+            if is_excluded(root, path, excluded) {
+                return false;
+            }
+            path == root || !is_hidden(entry.file_name())
+        });
 
     for entry in entries {
         let entry = match entry {
@@ -51,10 +65,9 @@ pub(super) fn walk(
         // Don't traverse directory symlinks, and ignore file symlinks pointing outside the library root.
         let metadata = if entry.path_is_symlink() {
             let target = fs::canonicalize(path);
-            if target
-                .as_ref()
-                .is_ok_and(|target| !target.starts_with(root))
-            {
+            if target.as_ref().is_ok_and(|target| {
+                !target.starts_with(root) || is_excluded(root, target, excluded)
+            }) {
                 continue;
             }
             has_links = true;

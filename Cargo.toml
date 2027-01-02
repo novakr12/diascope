@@ -38,7 +38,7 @@ notify = "8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 qrcode = { version = "0.15", default-features = false }
 resvg = { version = "0.51", default-features = false, optional = true }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

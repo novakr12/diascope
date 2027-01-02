@@ -13,10 +13,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::ensure_private_dir;
 pub use query::{MediaPage, MediaQuery, TimelineItem};
 use summary::CachedSummary;
 pub use summary::{FolderEntry, LibraryStats};
@@ -46,7 +48,8 @@ CREATE TABLE IF NOT EXISTS media (
     exposure      TEXT,
     iso           INTEGER,
     duration_ms   INTEGER,
-    blur_hex      TEXT
+    blur_hex      TEXT,
+    probed        INTEGER NOT NULL DEFAULT 1
 );
 DROP INDEX IF EXISTS media_taken_idx;
 DROP INDEX IF EXISTS media_folder_taken_idx;
@@ -62,6 +65,7 @@ CREATE TABLE IF NOT EXISTS starred (
 
 const WALL_CLOCK_DATES: i64 = 1;
 const HEIF_ORIENTATION: i64 = 2;
+const METADATA_REREAD: i64 = 3;
 
 /// Kind of a media file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,14 +144,20 @@ pub struct MediaItem {
 
 const FINGERPRINTS_UNDER: &str = "SELECT rel_path, size_bytes, mtime_ns FROM media \
      WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)";
+const SCAN_FINGERPRINTS_UNDER: &str = "SELECT rel_path, size_bytes, mtime_ns, probed FROM media \
+     WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)";
 
 pub type Fingerprints = HashMap<String, (u64, i64)>;
+pub(crate) type ScanFingerprints = HashMap<String, (u64, i64, bool)>;
 
 /// Handle to the SQLite index. Cheap to clone.
 #[derive(Clone)]
 pub struct Db {
     reader: Arc<Mutex<Connection>>,
     writer: Arc<Mutex<Connection>>,
+    /// When `Some`, favorites are stored in the attached `fav.favorites` table
+    /// keyed by this library hash instead of `main.starred`.
+    favorites_key: Option<Arc<str>>,
     summary: Arc<Mutex<Option<CachedSummary>>>,
 }
 
@@ -167,6 +177,21 @@ pub fn media_id(rel_path: &str) -> String {
 impl Db {
     /// Open (and create if needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_internal(path, None)
+    }
+
+    /// Open the index at `path`, keeping favorites in a separate database at
+    /// `favorites_path` keyed by `library_key` so clearing the cache preserves
+    /// all starred items.
+    pub fn open_with_favorites(
+        path: &Path,
+        favorites_path: &Path,
+        library_key: &str,
+    ) -> Result<Self, String> {
+        Self::open_internal(path, Some((favorites_path, library_key)))
+    }
+
+    fn open_internal(path: &Path, favorites: Option<(&Path, &str)>) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -176,17 +201,24 @@ impl Db {
         let connect = || {
             Connection::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))
         };
-        let writer = prepare_writer(connect()?)?;
-        let reader = connect()?;
-        reader
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(sql_err)?;
-        reader
-            .pragma_update(None, "cache_size", -8000)
-            .map_err(sql_err)?;
+        let mut writer = prepare_writer(connect()?)?;
+        let mut reader = prepare_reader(connect()?)?;
+        let favorites_key = match favorites {
+            Some((fav_path, library_key)) => {
+                match attach_favorites(&mut writer, &mut reader, fav_path, library_key) {
+                    Ok(()) => Some(Arc::from(library_key)),
+                    Err(err) => {
+                        eprintln!("diascope: keeping favorites in cache database ({err})");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         Ok(Self::new(
             Arc::new(Mutex::new(reader)),
             Arc::new(Mutex::new(writer)),
+            favorites_key,
         ))
     }
 
@@ -194,13 +226,18 @@ impl Db {
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
         let conn = Arc::new(Mutex::new(prepare_writer(conn)?));
-        Ok(Self::new(conn.clone(), conn))
+        Ok(Self::new(conn.clone(), conn, None))
     }
 
-    fn new(reader: Arc<Mutex<Connection>>, writer: Arc<Mutex<Connection>>) -> Self {
+    fn new(
+        reader: Arc<Mutex<Connection>>,
+        writer: Arc<Mutex<Connection>>,
+        favorites_key: Option<Arc<str>>,
+    ) -> Self {
         Self {
             reader,
             writer,
+            favorites_key,
             summary: Arc::default(),
         }
     }
@@ -217,6 +254,21 @@ impl Db {
         self.fingerprints(FINGERPRINTS_UNDER, params![rel_path, first, last])
     }
 
+    pub(crate) fn scan_fingerprints(&self) -> Result<ScanFingerprints, String> {
+        self.scan_fingerprints_sql(
+            "SELECT rel_path, size_bytes, mtime_ns, probed FROM media",
+            [],
+        )
+    }
+
+    pub(crate) fn scan_fingerprints_under(
+        &self,
+        rel_path: &str,
+    ) -> Result<ScanFingerprints, String> {
+        let (first, last) = descendants(rel_path);
+        self.scan_fingerprints_sql(SCAN_FINGERPRINTS_UNDER, params![rel_path, first, last])
+    }
+
     fn fingerprints(&self, sql: &str, params: impl Params) -> Result<Fingerprints, String> {
         let reader = lock(&self.reader)?;
         let mut stmt = reader.prepare_cached(sql).map_err(sql_err)?;
@@ -228,9 +280,44 @@ impl Db {
         rows.collect::<Result<_, _>>().map_err(sql_err)
     }
 
+    fn scan_fingerprints_sql(
+        &self,
+        sql: &str,
+        params: impl Params,
+    ) -> Result<ScanFingerprints, String> {
+        let reader = lock(&self.reader)?;
+        let mut stmt = reader.prepare_cached(sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params, |row| {
+                Ok((
+                    row.get(0)?,
+                    (
+                        row.get::<_, i64>(1)? as u64,
+                        row.get(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                    ),
+                ))
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
     /// Insert or replace a batch of items inside a single transaction.
     pub fn upsert_batch(&self, items: &[MediaItem]) -> Result<(), String> {
-        if items.is_empty() {
+        self.upsert_iter(items.iter().map(|item| (item, true)))
+    }
+
+    /// Insert or replace a batch of scanned items along with whether metadata
+    /// probing succeeded or was definitively rejected.
+    pub(crate) fn upsert_scanned_batch(&self, items: &[(MediaItem, bool)]) -> Result<(), String> {
+        self.upsert_iter(items.iter().map(|(item, probed)| (item, *probed)))
+    }
+
+    fn upsert_iter<'a>(
+        &self,
+        items: impl ExactSizeIterator<Item = (&'a MediaItem, bool)>,
+    ) -> Result<(), String> {
+        if items.len() == 0 {
             return Ok(());
         }
         let mut writer = lock(&self.writer)?;
@@ -241,13 +328,13 @@ impl Db {
                     "INSERT OR REPLACE INTO media (
                         id, rel_path, folder, filename, kind, size_bytes, mtime_ns, taken_at,
                         width, height, orientation, camera_make, camera_model, lens_model,
-                        focal_length, aperture, exposure, iso, duration_ms, blur_hex
+                        focal_length, aperture, exposure, iso, duration_ms, blur_hex, probed
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                               ?16, ?17, ?18, ?19, ?20)",
+                               ?16, ?17, ?18, ?19, ?20, ?21)",
                 )
                 .map_err(sql_err)?;
 
-            for item in items {
+            for (item, probed) in items {
                 let size_bytes = i64::try_from(item.size_bytes).unwrap_or(i64::MAX);
                 let duration_ms = item
                     .duration_ms
@@ -256,6 +343,7 @@ impl Db {
                 let width = i64::from(item.width);
                 let height = i64::from(item.height);
                 let orientation = i64::from(item.orientation);
+                let probed = i64::from(probed);
 
                 stmt.execute(params![
                     item.id,
@@ -278,6 +366,7 @@ impl Db {
                     iso,
                     duration_ms,
                     item.blur_hex,
+                    probed,
                 ])
                 .map_err(sql_err)?;
             }
@@ -330,67 +419,123 @@ impl Db {
             .map_err(sql_err)
     }
 
-    /// All starred media ids (as parsed `u64` timeline ids) stored in Diascope's private cache DB.
+    /// All starred media ids (as parsed `u64` timeline ids) stored in Diascope's favorites store.
     pub fn starred_ids(&self) -> Result<HashSet<u64>, String> {
         let reader = lock(&self.reader)?;
-        let mut stmt = reader
-            .prepare_cached("SELECT id FROM starred")
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql_err)?;
         let mut out = HashSet::new();
-        for row in rows {
-            let id = row.map_err(sql_err)?;
-            if let Ok(parsed) = u64::from_str_radix(&id, 16) {
-                out.insert(parsed);
+        if let Some(key) = self.favorites_key.as_deref() {
+            let mut stmt = reader
+                .prepare_cached("SELECT id FROM fav.favorites WHERE library_key = ?1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![key], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for row in rows {
+                let id = row.map_err(sql_err)?;
+                if let Ok(parsed) = u64::from_str_radix(&id, 16) {
+                    out.insert(parsed);
+                }
+            }
+        } else {
+            let mut stmt = reader
+                .prepare_cached("SELECT id FROM starred")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for row in rows {
+                let id = row.map_err(sql_err)?;
+                if let Ok(parsed) = u64::from_str_radix(&id, 16) {
+                    out.insert(parsed);
+                }
             }
         }
         Ok(out)
     }
 
-    /// Toggle whether `id` is starred in the private SQLite cache. Returns the new starred state.
+    /// Toggle whether `id` is starred. Returns the new starred state.
     pub fn toggle_star(&self, id: &str) -> Result<bool, String> {
         let writer = lock(&self.writer)?;
-        let exists: bool = writer
-            .prepare_cached("SELECT 1 FROM starred WHERE id = ?1")
-            .map_err(sql_err)?
-            .query_row(params![id], |_| Ok(true))
-            .optional()
-            .map_err(sql_err)?
-            .unwrap_or(false);
-        if exists {
-            writer
-                .execute("DELETE FROM starred WHERE id = ?1", params![id])
-                .map_err(sql_err)?;
-            Ok(false)
+        let now = unix_now_secs();
+        if let Some(key) = self.favorites_key.as_deref() {
+            let exists: bool = writer
+                .prepare_cached("SELECT 1 FROM fav.favorites WHERE library_key = ?1 AND id = ?2")
+                .map_err(sql_err)?
+                .query_row(params![key, id], |_| Ok(true))
+                .optional()
+                .map_err(sql_err)?
+                .unwrap_or(false);
+            if exists {
+                writer
+                    .execute(
+                        "DELETE FROM fav.favorites WHERE library_key = ?1 AND id = ?2",
+                        params![key, id],
+                    )
+                    .map_err(sql_err)?;
+                Ok(false)
+            } else {
+                writer
+                    .execute(
+                        "INSERT OR REPLACE INTO fav.favorites (library_key, id, starred_at) \
+                         VALUES (?1, ?2, ?3)",
+                        params![key, id, now],
+                    )
+                    .map_err(sql_err)?;
+                Ok(true)
+            }
         } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            writer
-                .execute(
-                    "INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)",
-                    params![id, now],
-                )
-                .map_err(sql_err)?;
-            Ok(true)
+            let exists: bool = writer
+                .prepare_cached("SELECT 1 FROM starred WHERE id = ?1")
+                .map_err(sql_err)?
+                .query_row(params![id], |_| Ok(true))
+                .optional()
+                .map_err(sql_err)?
+                .unwrap_or(false);
+            if exists {
+                writer
+                    .execute("DELETE FROM starred WHERE id = ?1", params![id])
+                    .map_err(sql_err)?;
+                Ok(false)
+            } else {
+                writer
+                    .execute(
+                        "INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)",
+                        params![id, now],
+                    )
+                    .map_err(sql_err)?;
+                Ok(true)
+            }
         }
     }
 
-    /// Batch-star or unstar a list of media ids in the private SQLite cache.
+    /// Batch-star or unstar a list of media ids.
     pub fn set_starred(&self, ids: &[String], starred: bool) -> Result<(), String> {
         if ids.is_empty() {
             return Ok(());
         }
         let mut writer = lock(&self.writer)?;
         let tx = writer.transaction().map_err(sql_err)?;
-        if starred {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+        let now = unix_now_secs();
+        if let Some(key) = self.favorites_key.as_deref() {
+            if starred {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO fav.favorites (library_key, id, starred_at) \
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .map_err(sql_err)?;
+                for id in ids {
+                    stmt.execute(params![key, id, now]).map_err(sql_err)?;
+                }
+            } else {
+                let mut stmt = tx
+                    .prepare_cached("DELETE FROM fav.favorites WHERE library_key = ?1 AND id = ?2")
+                    .map_err(sql_err)?;
+                for id in ids {
+                    stmt.execute(params![key, id]).map_err(sql_err)?;
+                }
+            }
+        } else if starred {
             let mut stmt = tx
                 .prepare_cached("INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)")
                 .map_err(sql_err)?;
@@ -407,6 +552,88 @@ impl Db {
         }
         tx.commit().map_err(sql_err)
     }
+
+    /// Move stars from old media ids to new media ids after files or folders
+    /// were renamed or moved.
+    pub fn move_stars(&self, renames: &[(String, String)]) -> Result<(), String> {
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let mut writer = lock(&self.writer)?;
+        let tx = writer.transaction().map_err(sql_err)?;
+        if let Some(key) = self.favorites_key.as_deref() {
+            let mut find = tx
+                .prepare_cached(
+                    "SELECT starred_at FROM fav.favorites WHERE library_key = ?1 AND id = ?2",
+                )
+                .map_err(sql_err)?;
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO fav.favorites (library_key, id, starred_at) \
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(sql_err)?;
+            let mut delete = tx
+                .prepare_cached("DELETE FROM fav.favorites WHERE library_key = ?1 AND id = ?2")
+                .map_err(sql_err)?;
+            for (old_id, new_id) in renames {
+                if old_id == new_id {
+                    continue;
+                }
+                if let Some(starred_at) = find
+                    .query_row(params![key, old_id], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map_err(sql_err)?
+                {
+                    insert
+                        .execute(params![key, new_id, starred_at])
+                        .map_err(sql_err)?;
+                    delete.execute(params![key, old_id]).map_err(sql_err)?;
+                }
+            }
+        } else {
+            let mut find = tx
+                .prepare_cached("SELECT starred_at FROM starred WHERE id = ?1")
+                .map_err(sql_err)?;
+            let mut insert = tx
+                .prepare_cached("INSERT OR REPLACE INTO starred (id, starred_at) VALUES (?1, ?2)")
+                .map_err(sql_err)?;
+            let mut delete = tx
+                .prepare_cached("DELETE FROM starred WHERE id = ?1")
+                .map_err(sql_err)?;
+            for (old_id, new_id) in renames {
+                if old_id == new_id {
+                    continue;
+                }
+                if let Some(starred_at) = find
+                    .query_row(params![old_id], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map_err(sql_err)?
+                {
+                    insert
+                        .execute(params![new_id, starred_at])
+                        .map_err(sql_err)?;
+                    delete.execute(params![old_id]).map_err(sql_err)?;
+                }
+            }
+        }
+        tx.commit().map_err(sql_err)
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn prepare_reader(conn: Connection) -> Result<Connection, String> {
+    conn.busy_timeout(Duration::from_secs(5)).map_err(sql_err)?;
+    conn.pragma_update(None, "cache_size", -8000)
+        .map_err(sql_err)?;
+    register_functions(&conn)?;
+    Ok(conn)
 }
 
 fn prepare_writer(mut conn: Connection) -> Result<Connection, String> {
@@ -420,10 +647,136 @@ fn prepare_writer(mut conn: Connection) -> Result<Connection, String> {
     )
     .map_err(sql_err)?;
     conn.execute_batch(SCHEMA).map_err(sql_err)?;
+    ensure_media_columns(&conn).map_err(sql_err)?;
     if let Err(err) = let_next_scan_correct_the_dates(&mut conn) {
         eprintln!("diascope: old dates are not corrected yet: {err}");
     }
+    register_functions(&conn)?;
     Ok(conn)
+}
+
+fn ensure_media_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+    let has_probed = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.is_ok_and(|col| col == "probed"));
+    if !has_probed {
+        conn.execute(
+            "ALTER TABLE media ADD COLUMN probed INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn attach_favorites(
+    writer: &mut Connection,
+    reader: &mut Connection,
+    favorites_path: &Path,
+    library_key: &str,
+) -> Result<(), String> {
+    if let Some(parent) = favorites_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    let fav_str = favorites_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 favorites path: {}", favorites_path.display()))?;
+
+    writer
+        .execute("ATTACH DATABASE ?1 AS fav", params![fav_str])
+        .map_err(sql_err)?;
+    writer
+        .execute_batch(
+            "PRAGMA fav.journal_mode = WAL;
+             PRAGMA fav.synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS fav.favorites (
+                 library_key TEXT    NOT NULL,
+                 id          TEXT    NOT NULL,
+                 starred_at  INTEGER NOT NULL,
+                 PRIMARY KEY (library_key, id)
+             );",
+        )
+        .map_err(sql_err)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(favorites_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    // Migrate any legacy favorites stored inside the cache database so they
+    // survive cache deletion from now on.
+    let legacy_count: i64 = writer
+        .query_row("SELECT COUNT(*) FROM main.starred", [], |row| row.get(0))
+        .unwrap_or(0);
+    if legacy_count > 0 {
+        writer
+            .execute(
+                "INSERT OR IGNORE INTO fav.favorites (library_key, id, starred_at) \
+                 SELECT ?1, id, starred_at FROM main.starred",
+                params![library_key],
+            )
+            .map_err(sql_err)?;
+        writer
+            .execute("DELETE FROM main.starred", [])
+            .map_err(sql_err)?;
+    }
+
+    reader
+        .execute("ATTACH DATABASE ?1 AS fav", params![fav_str])
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+/// Register Unicode-aware case-insensitive substring matching for search.
+fn register_functions(conn: &Connection) -> Result<(), String> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("contains_ci", 2, flags, |ctx| {
+        let rusqlite::types::ValueRef::Text(haystack) = ctx.get_raw(0) else {
+            return Ok(false);
+        };
+        let rusqlite::types::ValueRef::Text(needle_lower) = ctx.get_raw(1) else {
+            return Ok(false);
+        };
+        if haystack.is_ascii() && needle_lower.is_ascii() {
+            return Ok(contains_ascii_ci(haystack, needle_lower));
+        }
+        let (Ok(haystack), Ok(needle_lower)) = (
+            std::str::from_utf8(haystack),
+            std::str::from_utf8(needle_lower),
+        ) else {
+            return Ok(false);
+        };
+        Ok(haystack.to_lowercase().contains(needle_lower))
+    })
+    .map_err(sql_err)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    for start in 0..=limit {
+        if haystack[start].to_ascii_lowercase() == first
+            && haystack[start + 1..start + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn let_next_scan_correct_the_dates(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -441,6 +794,14 @@ fn let_next_scan_correct_the_dates(conn: &mut Connection) -> rusqlite::Result<()
             [],
         )?;
         tx.pragma_update(None, "user_version", HEIF_ORIENTATION)?;
+    }
+    if version < METADATA_REREAD {
+        tx.execute(
+            "UPDATE media SET probed = 0 \
+             WHERE kind = 'photo' OR (width = 0 AND duration_ms IS NULL)",
+            [],
+        )?;
+        tx.pragma_update(None, "user_version", METADATA_REREAD)?;
     }
     tx.commit()
 }
@@ -628,5 +989,110 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN"), "{plan}");
+        let scan_plan = explain(SCAN_FINGERPRINTS_UNDER, params!["a", "a/", "a0"]);
+        assert_eq!(
+            scan_plan.matches("SEARCH media USING INDEX").count(),
+            2,
+            "{scan_plan}"
+        );
+        assert!(!scan_plan.contains("SCAN"), "{scan_plan}");
+    }
+
+    #[test]
+    fn search_is_case_insensitive_for_unicode_letters() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let items = [
+            sample_item("Šuma/Čaša.png", 1_749_771_000),
+            sample_item("Žaba.jpg", 1_749_771_100),
+            sample_item("plain.jpg", 1_749_771_200),
+        ];
+        db.upsert_batch(&items).expect("upsert");
+
+        for (query, expected_rel) in [
+            ("čaša", "Šuma/Čaša.png"),
+            ("ČAŠA", "Šuma/Čaša.png"),
+            ("šuma", "Šuma/Čaša.png"),
+            ("žaba", "Žaba.jpg"),
+            ("PLAIN", "plain.jpg"),
+        ] {
+            let page = db
+                .query_media(&MediaQuery {
+                    q: Some(query.to_owned()),
+                    ..Default::default()
+                })
+                .expect("query");
+            assert_eq!(page.items.len(), 1, "query={query}");
+            assert_eq!(page.items[0].rel_path, expected_rel, "query={query}");
+        }
+    }
+
+    #[test]
+    fn favorites_survive_cache_deletion_and_migrate_from_legacy_table() {
+        let dir = std::env::temp_dir().join(format!("diascope-fav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        let favs = dir.join("data/favorites.sqlite");
+
+        // Legacy DB has a star inside library.sqlite.
+        let legacy_path = cache.join("library.sqlite");
+        let legacy = Db::open(&legacy_path).expect("open legacy");
+        let items = two_items(&legacy);
+        legacy.toggle_star(&items[0].id).expect("star legacy");
+        drop(legacy);
+
+        // Opening with external favorites migrates the star and keeps libraries apart.
+        let db_a = Db::open_with_favorites(&legacy_path, &favs, "lib_a").expect("open a");
+        let first = timeline_id(&items[0].id);
+        let second = timeline_id(&items[1].id);
+        assert_eq!(
+            db_a.starred_ids().expect("migrated"),
+            HashSet::from([first])
+        );
+        db_a.toggle_star(&items[1].id).expect("star second");
+        assert_eq!(
+            db_a.starred_ids().expect("both"),
+            HashSet::from([first, second])
+        );
+        drop(db_a);
+
+        // Deleting the entire cache dir leaves favorites intact on reopen.
+        std::fs::remove_dir_all(&cache).expect("delete cache");
+        let reopened = Db::open_with_favorites(&legacy_path, &favs, "lib_a").expect("reopen a");
+        reopened.upsert_batch(&items).expect("reindex");
+        assert_eq!(
+            reopened.starred_ids().expect("persisted"),
+            HashSet::from([first, second])
+        );
+        let starred_page = reopened
+            .query_media(&MediaQuery {
+                starred_only: true,
+                ..Default::default()
+            })
+            .expect("query starred");
+        assert_eq!(starred_page.items.len(), 2);
+
+        // A second library sharing favorites.sqlite does not see lib_a's stars.
+        let cache_b = dir.join("cache-b");
+        let db_b = Db::open_with_favorites(&cache_b.join("library.sqlite"), &favs, "lib_b")
+            .expect("open b");
+        assert!(db_b.starred_ids().expect("b empty").is_empty());
+
+        drop(reopened);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_stars_transfers_favorites_and_clears_old_id() {
+        let db = Db::open_in_memory().expect("in-memory db");
+        let old_id = media_id("trip/a.jpg");
+        let new_id = media_id("Trip 2026/a.jpg");
+        db.toggle_star(&old_id).expect("star");
+        db.move_stars(&[(old_id.clone(), new_id.clone())])
+            .expect("move");
+        assert_eq!(
+            db.starred_ids().expect("starred"),
+            HashSet::from([timeline_id(&new_id)])
+        );
     }
 }

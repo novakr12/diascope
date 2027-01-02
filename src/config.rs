@@ -32,6 +32,9 @@ pub struct Config {
     pub root_dir: PathBuf,
     /// Private cache directory holding the SQLite database and thumbnails.
     pub cache_dir: PathBuf,
+    /// Explicit cache base directory from `--cache-dir` or `DIASCOPE_CACHE_DIR`,
+    /// kept so switching libraries in the app continues to store caches under it.
+    pub cache_base: Option<PathBuf>,
     /// Address to bind the HTTP server to.
     pub host: String,
     /// Port to bind the HTTP server to.
@@ -334,8 +337,8 @@ fn port_value(name: &str, value: &str) -> Result<u16, String> {
 }
 
 fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
-    let root_dir = match args.dir.or_else(|| env_path("DIASCOPE_DIR")) {
-        Some(path) => path,
+    let (root_dir, root_fell_back) = match args.dir.or_else(|| env_path("DIASCOPE_DIR")) {
+        Some(path) => (path, false),
         None => default_root_dir(&settings)?,
     };
 
@@ -356,10 +359,8 @@ fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
         },
     };
 
-    let cache_dir = match args.cache_dir.or_else(|| env_path("DIASCOPE_CACHE_DIR")) {
-        Some(path) => path,
-        None => cache_dir_for_root(&root_dir),
-    };
+    let cache_base = args.cache_dir.or_else(|| env_path("DIASCOPE_CACHE_DIR"));
+    let cache_dir = cache_dir_for_root_in(cache_base.as_deref(), &root_dir, true);
 
     let has_window = cfg!(all(
         feature = "desktop",
@@ -367,7 +368,9 @@ fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
     ));
     let serve_only = args.serve || env_flag("DIASCOPE_SERVE") || !has_window;
 
-    let share_lan = args.share || (settings.share_lan && !serve_only);
+    // Never auto-start a remembered share when the saved library folder was
+    // missing and we silently fell back to Pictures or the working directory.
+    let share_lan = args.share || (settings.share_lan && !serve_only && !root_fell_back);
     let preferred_share_port = args
         .share_port
         .or_else(|| env_port_number("DIASCOPE_SHARE_PORT"))
@@ -381,6 +384,7 @@ fn resolve(args: CliArgs, settings: AppSettings) -> Result<Config, String> {
     Ok(Config {
         root_dir,
         cache_dir,
+        cache_base,
         host,
         port,
         watch: !args.no_watch && settings.watch_folder,
@@ -432,6 +436,38 @@ pub fn cache_dir_for_root(root: &Path) -> PathBuf {
     base.join(APP_NAME).join(root_hash_prefix(root))
 }
 
+/// Cache directory for one library folder, honouring an optional override from
+/// `--cache-dir` / `DIASCOPE_CACHE_DIR`.
+///
+/// When `allow_flat` is true and an existing flat cache (`library.sqlite` directly
+/// inside `base`) is present with no per-root folder yet, keep using that flat
+/// folder so existing setups keep their index.
+pub fn cache_dir_for_root_in(base: Option<&Path>, root: &Path, allow_flat: bool) -> PathBuf {
+    match base {
+        Some(override_dir) => {
+            let per_root = override_dir.join(root_hash_prefix(root));
+            if allow_flat && !per_root.exists() && override_dir.join("library.sqlite").exists() {
+                override_dir.to_path_buf()
+            } else {
+                per_root
+            }
+        }
+        None => cache_dir_for_root(root),
+    }
+}
+
+/// Location of the persisted user favorites database.
+///
+/// Kept under the user data directory rather than the cache directory so
+/// deleting the cache never erases favorites.
+pub fn favorites_db_path() -> PathBuf {
+    let base = dirs::data_dir()
+        .or_else(dirs::config_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(APP_NAME).join("favorites.sqlite")
+}
+
 /// Location of the persisted user settings file.
 pub fn settings_path() -> PathBuf {
     let base = dirs::config_dir()
@@ -446,18 +482,85 @@ fn key_or_none<'de, D: Deserializer<'de>>(saved: D) -> Result<Option<ShareKey>, 
     Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
-/// Load the persisted settings, falling back to defaults.
-pub fn load_settings() -> AppSettings {
-    let path = settings_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        return AppSettings::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+enum SettingsRead {
+    Ok(AppSettings),
+    Missing,
+    Damaged {
+        recovered: AppSettings,
+        reason: String,
+    },
+    Unreadable(io::Error),
 }
 
-/// Persist the settings atomically, readable only by the current user.
-pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
-    let path = settings_path();
+fn read_settings_from(path: &Path) -> SettingsRead {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return SettingsRead::Missing,
+        Err(err) => return SettingsRead::Unreadable(err),
+    };
+    match serde_json::from_slice::<AppSettings>(&bytes) {
+        Ok(settings) => SettingsRead::Ok(settings),
+        Err(err) => SettingsRead::Damaged {
+            recovered: recover_settings(&bytes),
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Recover every valid field from a JSON object when one field has an unknown
+/// enum value or wrong type. Returns defaults if the file is not a JSON object.
+fn recover_settings(bytes: &[u8]) -> AppSettings {
+    fn take<T: serde::de::DeserializeOwned>(
+        map: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        slot: &mut T,
+    ) {
+        if let Some(value) = map.get(key)
+            && let Ok(parsed) = serde_json::from_value(value.clone())
+        {
+            *slot = parsed;
+        }
+    }
+
+    let mut settings = AppSettings::default();
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
+        return settings;
+    };
+    take(&map, "root_dir", &mut settings.root_dir);
+    take(&map, "share_lan", &mut settings.share_lan);
+    take(&map, "share_port", &mut settings.share_port);
+    take(&map, "share_key", &mut settings.share_key);
+    take(&map, "theme", &mut settings.theme);
+    take(&map, "grid_density", &mut settings.grid_density);
+    take(&map, "memory_mode", &mut settings.memory_mode);
+    take(&map, "autoplay_videos", &mut settings.autoplay_videos);
+    take(&map, "start_videos_muted", &mut settings.start_videos_muted);
+    take(&map, "hardware_accel", &mut settings.hardware_accel);
+    take(&map, "watch_folder", &mut settings.watch_folder);
+    settings
+}
+
+fn load_settings_from(path: &Path) -> AppSettings {
+    match read_settings_from(path) {
+        SettingsRead::Ok(settings) => settings,
+        SettingsRead::Missing => AppSettings::default(),
+        SettingsRead::Damaged { recovered, reason } => {
+            eprintln!("diascope: cannot parse {}: {reason}", path.display());
+            recovered
+        }
+        SettingsRead::Unreadable(err) => {
+            eprintln!("diascope: cannot read {}: {err}", path.display());
+            AppSettings::default()
+        }
+    }
+}
+
+/// Load the persisted settings, falling back to defaults.
+pub fn load_settings() -> AppSettings {
+    load_settings_from(&settings_path())
+}
+
+fn save_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -477,8 +580,33 @@ pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
     io::Write::write_all(&mut file, &json)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Persist the settings atomically, readable only by the current user.
+pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
+    save_settings_to(&settings_path(), settings)
+}
+
+fn update_settings_at(path: &Path, change: impl FnOnce(&mut AppSettings)) -> io::Result<()> {
+    let mut settings = match read_settings_from(path) {
+        SettingsRead::Ok(settings) => settings,
+        SettingsRead::Missing => AppSettings::default(),
+        SettingsRead::Damaged { recovered, reason } => {
+            let backup = path.with_extension("json.bad");
+            eprintln!(
+                "diascope: cannot parse {}, moving aside to {}: {reason}",
+                path.display(),
+                backup.display()
+            );
+            std::fs::rename(path, &backup)?;
+            recovered
+        }
+        SettingsRead::Unreadable(err) => return Err(err),
+    };
+    change(&mut settings);
+    save_settings_to(path, &settings)
 }
 
 /// Whether the change could be saved.
@@ -486,9 +614,7 @@ pub async fn update_settings(change: impl FnOnce(&mut AppSettings) + Send + 'sta
     static SAVING: Mutex<()> = Mutex::new(());
     let saved = tokio::task::spawn_blocking(move || {
         let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut settings = load_settings();
-        change(&mut settings);
-        save_settings(&settings)
+        update_settings_at(&settings_path(), change)
     })
     .await;
     let saved = saved.unwrap_or_else(|err| Err(io::Error::other(err)));
@@ -544,19 +670,23 @@ fn env_flag(key: &str) -> bool {
 /// Library folder used when nothing was named explicitly.
 ///
 /// The folder chosen in the desktop app wins, then the user's Pictures folder,
-/// then the current directory.
-fn default_root_dir(settings: &AppSettings) -> Result<PathBuf, String> {
+/// then the current directory. The second tuple element is `true` when a saved
+/// `root_dir` could not be used and a fallback was picked instead.
+fn default_root_dir(settings: &AppSettings) -> Result<(PathBuf, bool), String> {
     if let Some(dir) = settings.root_dir.as_ref()
         && dir.is_dir()
     {
-        return Ok(dir.clone());
+        return Ok((dir.clone(), false));
     }
+    let fell_back = settings.root_dir.is_some();
     if let Some(dir) = dirs::picture_dir()
         && dir.is_dir()
     {
-        return Ok(dir);
+        return Ok((dir, fell_back));
     }
-    std::env::current_dir().map_err(|err| format!("cannot determine a library folder: {err}"))
+    std::env::current_dir()
+        .map(|dir| (dir, fell_back))
+        .map_err(|err| format!("cannot determine a library folder: {err}"))
 }
 
 #[cfg(test)]
@@ -703,5 +833,93 @@ mod tests {
         assert!(settings.watch_folder);
         assert!(!settings.autoplay_videos);
         assert!(!settings.start_videos_muted);
+    }
+
+    #[test]
+    fn missing_saved_folder_does_not_auto_start_saved_share() {
+        let missing = std::env::temp_dir().join("diascope-missing-saved-folder-xyz");
+        let settings = AppSettings {
+            root_dir: Some(missing.clone()),
+            share_lan: true,
+            ..AppSettings::default()
+        };
+        let config = resolve(CliArgs::default(), settings.clone()).expect("config");
+        assert_ne!(config.root_dir, missing);
+        assert!(
+            !config.share_lan,
+            "fallback folder must not inherit saved share_lan"
+        );
+
+        let explicit = CliArgs {
+            share: true,
+            ..CliArgs::default()
+        };
+        let config = resolve(explicit, settings).expect("config");
+        assert!(config.share_lan, "explicit --share still starts sharing");
+    }
+
+    #[test]
+    fn cache_override_uses_per_root_dirs_and_recognises_flat_cache() {
+        let base = std::env::temp_dir().join(format!("diascope-cache-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+
+        let a = Path::new("/tmp/library-a");
+        let b = Path::new("/tmp/library-b");
+        let dir_a = cache_dir_for_root_in(Some(&base), a, true);
+        let dir_b = cache_dir_for_root_in(Some(&base), b, false);
+        assert_eq!(dir_a, base.join(root_hash_prefix(a)));
+        assert_eq!(dir_b, base.join(root_hash_prefix(b)));
+        assert_ne!(dir_a, dir_b);
+
+        // Existing flat cache is honoured on startup when no per-root dir exists yet.
+        std::fs::write(base.join("library.sqlite"), b"").expect("flat marker");
+        assert_eq!(cache_dir_for_root_in(Some(&base), a, true), base);
+        assert_eq!(
+            cache_dir_for_root_in(Some(&base), b, false),
+            base.join(root_hash_prefix(b))
+        );
+        std::fs::create_dir_all(&dir_b).expect("create per-root dir for b");
+        assert_eq!(cache_dir_for_root_in(Some(&base), b, true), dir_b);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn damaged_settings_are_backed_up_and_valid_fields_recovered() {
+        let dir = std::env::temp_dir().join(format!("diascope-cfg-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        // Syntax error: moved aside to config.json.bad before saving.
+        let path = dir.join("config.json");
+        let bad_syntax = b"{ \"share_port\": 9001, ";
+        std::fs::write(&path, bad_syntax).expect("write broken json");
+        update_settings_at(&path, |s| s.share_port = 9100).expect("update");
+        assert_eq!(
+            std::fs::read(dir.join("config.json.bad")).expect("backup"),
+            bad_syntax
+        );
+        assert_eq!(load_settings_from(&path).share_port, 9100);
+
+        // Valid JSON with one bad enum value: valid fields survive.
+        let bad_field = br#"{"share_port": 9200, "theme": "neon", "hardware_accel": false}"#;
+        std::fs::write(&path, bad_field).expect("write bad field json");
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.share_port, 9200);
+        assert_eq!(loaded.theme, None);
+        assert!(!loaded.hardware_accel);
+
+        update_settings_at(&path, |s| s.autoplay_videos = true).expect("update");
+        assert_eq!(
+            std::fs::read(dir.join("config.json.bad")).expect("backup"),
+            bad_field
+        );
+        let saved = load_settings_from(&path);
+        assert_eq!(saved.share_port, 9200);
+        assert!(!saved.hardware_accel);
+        assert!(saved.autoplay_videos);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

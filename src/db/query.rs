@@ -4,7 +4,8 @@ use serde::Serialize;
 
 use super::{COLUMNS, Db, MediaItem, MediaKind, descendants, lock, row_to_item, sql_err};
 
-const TIMELINE_COLUMNS: &str = "id, taken_at, mtime_ns, width, height, kind = 'video', duration_ms";
+const TIMELINE_COLUMNS: &str =
+    "id, taken_at, mtime_ns, size_bytes, width, height, kind = 'video', duration_ms";
 
 const SORTED_FOLDER_MAX: usize = 20_000;
 
@@ -33,6 +34,7 @@ pub struct TimelineItem {
     pub id: u64,
     pub taken_at: i64,
     pub mtime_ns: i64,
+    pub size_bytes: u64,
     pub width: u32,
     pub height: u32,
     pub is_video: bool,
@@ -68,7 +70,13 @@ impl Db {
             query.limit.min(1000)
         };
         let folder_size = self.size_of_filter(query)?;
-        let (sql, values) = media_sql(COLUMNS, query, folder_size, limit as i64 + 1);
+        let (sql, values) = media_sql(
+            COLUMNS,
+            query,
+            folder_size,
+            limit as i64 + 1,
+            self.favorites_key.as_deref(),
+        );
 
         let mut items = {
             let reader = lock(&self.reader)?;
@@ -103,7 +111,13 @@ impl Db {
             ..query.clone()
         };
         let folder_size = self.size_of_filter(&query)?;
-        let (sql, values) = media_sql(TIMELINE_COLUMNS, &query, folder_size, -1);
+        let (sql, values) = media_sql(
+            TIMELINE_COLUMNS,
+            &query,
+            folder_size,
+            -1,
+            self.favorites_key.as_deref(),
+        );
         let reader = lock(&self.reader)?;
         let mut stmt = reader.prepare_cached(&sql).map_err(sql_err)?;
         let rows = stmt
@@ -126,11 +140,12 @@ fn row_to_timeline_item(row: &Row<'_>) -> rusqlite::Result<TimelineItem> {
         id: u64::from_str_radix(id, 16).unwrap_or(0),
         taken_at: row.get(1)?,
         mtime_ns: row.get(2)?,
-        width: side(3)?,
-        height: side(4)?,
-        is_video: row.get(5)?,
+        size_bytes: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        width: side(4)?,
+        height: side(5)?,
+        is_video: row.get(6)?,
         duration_ms: row
-            .get::<_, Option<i64>>(6)?
+            .get::<_, Option<i64>>(7)?
             .and_then(|value| u32::try_from(value).ok()),
     })
 }
@@ -140,6 +155,7 @@ fn media_sql(
     query: &MediaQuery,
     folder_size: usize,
     limit: i64,
+    favorites_key: Option<&str>,
 ) -> (String, Vec<SqlValue>) {
     let mut index = "media_by_date";
     let mut clauses = Vec::new();
@@ -155,7 +171,15 @@ fn media_sql(
     }
 
     if query.starred_only {
-        clauses.push("id IN (SELECT id FROM starred)".to_owned());
+        match favorites_key {
+            Some(key) => {
+                let key = bind(key.to_owned().into());
+                clauses.push(format!(
+                    "id IN (SELECT id FROM fav.favorites WHERE library_key = {key})"
+                ));
+            }
+            None => clauses.push("id IN (SELECT id FROM starred)".to_owned()),
+        }
     }
 
     if let Some(folder) = folder_filter(query) {
@@ -172,7 +196,7 @@ fn media_sql(
     }
 
     if let Some(term) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-        let pattern = bind(format!("%{}%", escape_like(term)).into());
+        let needle = bind(term.to_lowercase().into());
         let matches = [
             "filename",
             "folder",
@@ -180,7 +204,7 @@ fn media_sql(
             "camera_model",
             "lens_model",
         ]
-        .map(|column| format!("{column} LIKE {pattern} ESCAPE '\\'"));
+        .map(|column| format!("contains_ci({column}, {needle})"));
         clauses.push(format!("({})", matches.join(" OR ")));
     }
 
@@ -211,24 +235,13 @@ fn folder_filter(query: &MediaQuery) -> Option<&str> {
     query.folder.as_deref().filter(|folder| !folder.is_empty())
 }
 
-fn escape_like(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::explain;
     use super::*;
 
     fn plan(query: &MediaQuery, folder_size: usize) -> String {
-        let (sql, values) = media_sql(COLUMNS, query, folder_size, 120);
+        let (sql, values) = media_sql(COLUMNS, query, folder_size, 120, None);
         explain(&sql, params_from_iter(values))
     }
 

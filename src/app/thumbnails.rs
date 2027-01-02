@@ -19,6 +19,7 @@ const READY_BUDGET_BYTES: usize = 64 << 20;
 #[derive(Debug, Clone)]
 pub struct Thumbnail {
     pub mtime_ns: i64,
+    pub size_bytes: u64,
     pub size: Pixels,
     pub handle: Handle,
 }
@@ -32,7 +33,7 @@ pub struct Request {
 #[derive(Debug)]
 pub struct Thumbnails {
     ready: HashMap<u64, (Thumbnail, u64)>,
-    failed: HashMap<u64, i64>,
+    failed: HashMap<u64, (i64, u64)>,
     loading: HashMap<u64, task::Handle>,
     at_once: usize,
     clock: u64,
@@ -71,6 +72,11 @@ impl Thumbnails {
 
     pub fn retry_failed(&mut self) {
         self.failed.clear();
+    }
+
+    #[cfg(test)]
+    pub fn budget(&self) -> usize {
+        self.budget
     }
 
     /// How many bytes of decoded grid thumbnails may be kept in memory.
@@ -132,15 +138,16 @@ impl Thumbnails {
     }
 
     fn is_missing(&self, Request { item, size }: &Request, is_resizing: bool) -> bool {
-        if self.loading.contains_key(&item.id) || self.failed.get(&item.id) == Some(&item.mtime_ns)
-        {
+        let version = (item.mtime_ns, item.size_bytes);
+        if self.loading.contains_key(&item.id) || self.failed.get(&item.id) == Some(&version) {
             return false;
         }
         self.ready
             .get(&item.id)
             .map(|(thumb, _)| thumb)
             .is_none_or(|thumbnail| {
-                thumbnail.mtime_ns != item.mtime_ns || (thumbnail.size != *size && !is_resizing)
+                (thumbnail.mtime_ns, thumbnail.size_bytes) != version
+                    || (thumbnail.size != *size && !is_resizing)
             })
     }
 
@@ -175,6 +182,7 @@ impl Thumbnails {
             Some(handle) => {
                 let thumbnail = Thumbnail {
                     mtime_ns: item.mtime_ns,
+                    size_bytes: item.size_bytes,
                     size,
                     handle,
                 };
@@ -182,7 +190,8 @@ impl Thumbnails {
                 self.ready.insert(item.id, (thumbnail, self.clock));
             }
             None => {
-                self.failed.insert(item.id, item.mtime_ns);
+                self.failed
+                    .insert(item.id, (item.mtime_ns, item.size_bytes));
             }
         }
     }
@@ -272,6 +281,7 @@ mod tests {
             let handle = Handle::from_rgba(TILE.0, TILE.1, Vec::new());
             let thumbnail = Thumbnail {
                 mtime_ns: 1,
+                size_bytes: 1,
                 size: TILE,
                 handle,
             };

@@ -249,16 +249,47 @@ pub fn dropline_available() -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
 }
 
+/// Keep each `dropline send` argv well under Windows' 32,767-char CreateProcessW limit.
+const MAX_DROPLINE_BATCH_CHARS: usize = 24_000;
+
+fn batch_dropline_paths(paths: &[PathBuf], max_chars: usize) -> Vec<&[PathBuf]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut chars = 0usize;
+    for (idx, path) in paths.iter().enumerate() {
+        // Reserve 3 chars for quotes + separating space per argument.
+        let arg_len = path.as_os_str().len().saturating_add(3);
+        if idx > start && chars.saturating_add(arg_len) > max_chars {
+            batches.push(&paths[start..idx]);
+            start = idx;
+            chars = 0;
+        }
+        chars = chars.saturating_add(arg_len);
+    }
+    if start < paths.len() {
+        batches.push(&paths[start..]);
+    }
+    batches
+}
+
 pub fn send_via_dropline(paths: Vec<PathBuf>) -> Result<(), String> {
     if paths.is_empty() {
         return Err("No files selected.".to_owned());
     }
-    let mut cmd = Command::new("dropline");
-    cmd.arg("send")
-        .args(&paths)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    dropline_result(cmd.output())
+    for batch in batch_dropline_paths(&paths, MAX_DROPLINE_BATCH_CHARS) {
+        let mut cmd = Command::new("dropline");
+        cmd.arg("send")
+            .args(batch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(diascope::CREATE_NO_WINDOW);
+        }
+        dropline_result(cmd.output())?;
+    }
+    Ok(())
 }
 
 fn dropline_result(finished: std::io::Result<std::process::Output>) -> Result<(), String> {
@@ -272,31 +303,48 @@ fn dropline_result(finished: std::io::Result<std::process::Output>) -> Result<()
     Err(format!("Dropline could not send: {reason}"))
 }
 
-pub fn copy_image_to_clipboard(path: PathBuf) -> Result<(), String> {
+/// The type under which the bytes of this photo can be put on the clipboard,
+/// if other programs are known to read it there.
+fn clipboard_mime(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Whether [`copy_image_to_clipboard`] needs the decoded picture of this photo.
+pub fn needs_decoding(rel_path: &str) -> bool {
+    cfg!(target_os = "linux") && clipboard_mime(Path::new(rel_path)).is_none()
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_data(
+    path: &Path,
+    decoded: Option<image::RgbImage>,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if let Some(picture) = decoded {
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|err| format!("Could not copy image: {err}"))?;
+        return Ok((png.into_inner(), "image/png"));
+    }
+    let mime = clipboard_mime(path).ok_or("Unsupported image format for clipboard.")?;
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read image: {err}"))?;
+    Ok((bytes, mime))
+}
+
+pub fn copy_image_to_clipboard(
+    path: PathBuf,
+    decoded: Option<image::RgbImage>,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         use std::io::Write;
-        let mime = match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("png") => "image/png",
-            Some("jpg" | "jpeg") => "image/jpeg",
-            Some("webp") => "image/webp",
-            Some("gif") => "image/gif",
-            _ => "image/png",
-        };
-        let bytes = if mime == "image/png"
-            || mime == "image/jpeg"
-            || mime == "image/webp"
-            || mime == "image/gif"
-        {
-            std::fs::read(&path).map_err(|err| format!("Could not read image: {err}"))?
-        } else {
-            return Err("Unsupported image format for clipboard.".to_owned());
-        };
+        let (bytes, mime) = clipboard_data(&path, decoded)?;
         let try_tool = |program: &str, args: &[&str]| -> Result<(), String> {
             let mut child = Command::new(program)
                 .args(args)
@@ -324,6 +372,8 @@ pub fn copy_image_to_clipboard(path: PathBuf) -> Result<(), String> {
             .or_else(|_| try_tool("wl-copy", &["--type", mime]))
             .map_err(|_| "Install wl-copy or xclip to copy images.".to_owned())
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = decoded;
     #[cfg(target_os = "windows")]
     {
         let script = "Add-Type -AssemblyName System.Windows.Forms; \
@@ -412,6 +462,28 @@ mod tests {
             uri_of(Path::new("/a b/ž#1.jpg")),
             "file:///a%20b/%C5%BE%231.jpg"
         );
+    }
+
+    #[test]
+    fn photos_reach_the_clipboard_as_the_type_they_are_labelled_with() {
+        let folder = std::env::temp_dir().join(format!("diascope-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for extension in diascope::scanner::PHOTO_EXTENSIONS {
+            let name = format!("photo.{}", extension.to_ascii_uppercase());
+            let path = folder.join(&name);
+            std::fs::write(&path, "original").unwrap();
+            let decoded = needs_decoding(&name).then(|| image::RgbImage::new(3, 2));
+            let (bytes, mime) = clipboard_data(&path, decoded).unwrap();
+            if bytes == b"original" {
+                let known = image::ImageFormat::from_extension(extension).unwrap();
+                assert_eq!(mime, known.to_mime_type());
+            } else {
+                assert_eq!(mime, "image/png");
+                let picture = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png);
+                assert_eq!(picture.unwrap().width(), 3);
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

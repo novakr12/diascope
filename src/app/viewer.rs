@@ -81,7 +81,7 @@ pub struct Viewer {
     frame: RefCell<Option<CachedFrame>>,
 }
 
-type PhotoKey = (u64, i64);
+type PhotoKey = (u64, i64, u64);
 
 /// The last frame drawn, together with everything that shaped it.
 #[derive(Debug)]
@@ -97,7 +97,7 @@ struct CachedFrame {
 }
 
 fn key_of(item: TimelineItem) -> PhotoKey {
-    (item.id, item.mtime_ns)
+    (item.id, item.mtime_ns, item.size_bytes)
 }
 
 /// A least recently used cache of decoded previews, bounded in entries and bytes.
@@ -123,6 +123,11 @@ impl Default for PreviewCache {
 impl PreviewCache {
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub fn limits(&self) -> (usize, usize) {
+        (self.max_entries, self.max_bytes)
     }
 
     /// How many previews, and how many bytes of them, are kept around.
@@ -958,6 +963,7 @@ mod tests {
             id,
             taken_at: 1,
             mtime_ns: 1,
+            size_bytes: 1,
             width,
             height,
             is_video: false,
@@ -1092,14 +1098,14 @@ mod tests {
         let mut cache = PreviewCache::default();
         let last = MAX_PREVIEW_ENTRIES as u64 + 1;
         for id in 0..=last {
-            cache.insert((id, 1), picture(64, 64));
+            cache.insert((id, 1, 1), picture(64, 64));
         }
-        cache.trim(&[(0, 1)]);
+        cache.trim(&[(0, 1, 1)]);
         assert_eq!(cache.len(), MAX_PREVIEW_ENTRIES);
-        assert!(cache.contains_key(&(0, 1)));
-        assert!(!cache.contains_key(&(1, 1)));
-        assert!(!cache.contains_key(&(2, 1)));
-        assert!(cache.contains_key(&(last, 1)));
+        assert!(cache.contains_key(&(0, 1, 1)));
+        assert!(!cache.contains_key(&(1, 1, 1)));
+        assert!(!cache.contains_key(&(2, 1, 1)));
+        assert!(cache.contains_key(&(last, 1, 1)));
     }
 
     #[test]
@@ -1140,6 +1146,13 @@ mod tests {
         assert_eq!(sizes(&viewer.wanted([None, None])), [(1, ThumbSize::Lg)]);
         viewer.loaded(edited, ThumbSize::Lg, Ok(picture(300, 200)));
         assert_ne!(viewer.frame().unwrap().handle.id(), before);
+
+        let resized_same_mtime = TimelineItem {
+            size_bytes: 2,
+            ..edited
+        };
+        viewer.show(1, resized_same_mtime);
+        assert_eq!(sizes(&viewer.wanted([None, None])), [(1, ThumbSize::Lg)]);
     }
 
     #[test]

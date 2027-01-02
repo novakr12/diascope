@@ -69,6 +69,7 @@ fn photos(range: Range<u64>) -> Vec<TimelineItem> {
             id: index + 1,
             taken_at: 1_749_771_000 - index as i64 * 60,
             mtime_ns: 1,
+            size_bytes: 1,
             width: 400,
             height: 300,
             is_video: index == 2,
@@ -446,18 +447,92 @@ async fn nothing_flies_to_a_tile_that_is_gone() {
 async fn tiles_are_multi_selected_by_click_and_shift_and_escape() {
     let mut app = TestApp::with_photos(WINDOW);
     let _ = app.update(Message::SelectTile(1, false, false));
-    assert_eq!(app.multi_selected, HashSet::from([1]));
-    assert_eq!(app.multi_anchor, Some(1));
+    assert_eq!(app.multi_selected, HashSet::from([2]));
+    assert_eq!(app.multi_anchor, Some(2));
 
     let _ = app.update(Message::SelectTile(3, false, true));
-    assert_eq!(app.multi_selected, HashSet::from([1, 2, 3]));
+    assert_eq!(app.multi_selected, HashSet::from([2, 3, 4]));
 
     let _ = app.update(Message::SelectTile(3, false, false));
-    assert_eq!(app.multi_selected, HashSet::from([1, 2]));
+    assert_eq!(app.multi_selected, HashSet::from([2, 3]));
 
     let _ = app.update(Message::Key(Key::Named(Named::Escape), Modifiers::empty()));
     assert!(app.multi_selected.is_empty());
     assert_eq!(app.multi_anchor, None);
+}
+
+#[tokio::test]
+async fn selected_tiles_keep_their_photos_when_the_grid_changes() {
+    let mut app = TestApp::with_photos(WINDOW);
+    app.timeline = Timeline::new(photos(1..5), 900.0, None);
+    app.starts_at_top = false;
+    let _ = app.update(Message::SelectTile(0, false, false));
+    let _ = app.update(Message::SelectTile(1, false, false));
+    answer(&mut app, photos(0..5));
+    assert_eq!(app.multi_selected, HashSet::from([2, 3]));
+    let _ = app.update(Message::SelectTile(3, false, true));
+    assert_eq!(app.multi_selected, HashSet::from([2, 3, 4]));
+
+    let _ = app.update(Message::SetKind(Some(MediaKind::Video)));
+    answer(&mut app, photos(2..3));
+    assert_eq!(app.multi_selected, HashSet::from([3]));
+    assert_eq!(app.multi_anchor, Some(3));
+
+    let _ = app.update(Message::LibrarySwitched(Ok(())));
+    assert!(app.multi_selected.is_empty() && app.multi_anchor.is_none());
+}
+
+#[tokio::test]
+async fn unstarred_photos_leave_the_favorites_once_that_is_saved() {
+    let mut app = TestApp::with_photos(WINDOW);
+    app.query.starred_only = true;
+    app.starred = HashSet::from([1, 2, 3]);
+    let _ = app.update(Message::SelectTile(0, false, false));
+    let _ = app.update(Message::SelectTile(1, false, false));
+    let loads = app.load_number;
+    let save = app.update(Message::StarSelected);
+    assert_eq!(app.load_number, loads, "the change is not saved yet");
+    run_all(&mut app, save).await;
+    assert_eq!(app.load_number, loads + 1);
+    assert_eq!(app.starred, HashSet::from([3]));
+
+    let failed = Message::Starred(app.library_number, vec![3], Err("disk full".to_owned()));
+    let _ = app.update(failed);
+    assert_eq!(app.toast.as_deref(), Some("disk full"));
+    assert_eq!(app.starred, HashSet::from([3]));
+}
+
+#[tokio::test]
+async fn a_new_library_brings_its_own_favorites_and_keeps_the_settings() {
+    let mut app = TestApp::with_photos(WINDOW);
+    let id = format!("{:016x}", 2);
+    app.library.db.set_starred(&[id], true).unwrap();
+    app.starred = HashSet::from([1]);
+    let _ = app.update(Message::SetMemoryMode(MemoryMode::Low));
+    let _ = app.update(Message::Open(0));
+    let _ = app.update(Message::ToggleSlideshow);
+    let old = app.library_number;
+
+    let switched = app.update(Message::LibrarySwitched(Ok(())));
+    assert!(app.starred.is_empty() && !app.slideshow);
+    let low = MemoryMode::Low;
+    assert_eq!(app.thumbnails.budget(), low.grid_cache_bytes());
+    let previews = (low.preview_entries(), low.preview_bytes());
+    assert_eq!(app.preview_cache.limits(), previews);
+    run_all(&mut app, switched).await;
+    assert_eq!(app.starred, HashSet::from([2]));
+
+    let _ = app.update(Message::StarredLoaded(old, HashSet::from([1])));
+    let _ = app.update(Message::Starred(old, vec![1], Ok(true)));
+    assert_eq!(app.starred, HashSet::from([2]));
+}
+
+#[tokio::test]
+async fn a_slideshow_ends_when_its_photo_disappears() {
+    let mut app = TestApp::viewing(WINDOW, 3);
+    let _ = app.update(Message::ToggleSlideshow);
+    answer(&mut app, photos(0..3));
+    assert!(app.viewer.is_none() && !app.slideshow);
 }
 
 #[tokio::test]

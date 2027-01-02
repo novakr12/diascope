@@ -1,4 +1,4 @@
-use diascope::db::{FolderEntry, MediaItem, MediaKind};
+use diascope::db::{FolderEntry, MediaItem, MediaKind, TimelineItem};
 use diascope::share::ShareSession;
 use diascope::thumbs::ThumbSize;
 use iced::keyboard::key::Named;
@@ -10,6 +10,7 @@ use iced_test::simulator::click;
 
 use super::*;
 use crate::app::tests::{TestApp, answer};
+use crate::app::timeline::Timeline;
 use crate::app::{SEARCH_INPUT, ShareLink};
 
 const LARGE: Size = Size::new(1280.0, 820.0);
@@ -125,6 +126,22 @@ async fn the_second_half_of_a_double_click_does_not_close_the_photo() {
     std::thread::sleep(std::time::Duration::from_millis(450));
     ui.simulate(click());
     assert_eq!(sent(ui), ["CloseViewer"]);
+}
+
+#[tokio::test]
+async fn the_selection_bar_covers_the_photos_behind_it() {
+    let mut app = TestApp::new(LARGE);
+    let item = TestApp::with_photos(LARGE).timeline.items[0];
+    let items = (1..200).map(|id| TimelineItem { id, ..item }).collect();
+    app.timeline = Timeline::new(items, 900.0, None);
+    let _ = app.update(Message::SelectTile(0, false, false));
+    let label = ui(&app).find("1 selected").unwrap().bounds().center();
+    assert!(clicked_at(&app, label.x, label.y).is_empty());
+    assert!(tapped_at(&app, label.x, label.y).is_empty());
+    assert_eq!(clicked(&app, "Star"), ["StarSelected"]);
+    let _ = app.update(Message::ClearMultiSelect);
+    assert_eq!(clicked_at(&app, label.x, label.y).len(), 1, "a photo");
+    assert_eq!(tapped_at(&app, label.x, label.y).len(), 1, "a photo");
 }
 
 #[tokio::test]

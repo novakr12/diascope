@@ -1,19 +1,20 @@
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use diascope::thumbs::{VideoHwAccel, mark_hw_accel_failed, video_hw_accel};
+use diascope::thumbs::{VideoHwAccel, auto_hw_accel, skip_broken_hw_accel, video_hw_accel};
 use iced::Task;
 use iced::widget::image::Handle;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::ReceiverStream;
 
 const AUDIO_WARMUP: Duration = Duration::from_millis(120);
+const ERRORS_KEPT: u64 = 16 << 10;
 const FRAMES_PER_SECOND: u64 = 30;
 const LARGEST_EDGE: f32 = 1920.0;
 const NEAR_THE_END_MS: u64 = 250;
@@ -195,6 +196,7 @@ impl VideoPlayer {
             duration_ms: self.duration_ms,
             plays,
             is_muted: self.is_muted,
+            has_shown: self.frame.is_some(),
         };
         thread::spawn(move || {
             if let Some(end) = job.run(&playback, &tx) {
@@ -273,10 +275,11 @@ impl Playback {
         let Some(programs) = programs.as_mut() else {
             return Ok(None);
         };
-        let mut child = command.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut child = command.stdin(Stdio::null()).spawn()?;
         let program = Program {
             id: child.id(),
             output: child.stdout.take(),
+            errors: child.stderr.take().map(read_errors),
         };
         programs.push(child);
         Ok(Some(program))
@@ -322,6 +325,18 @@ impl Playback {
 struct Program {
     id: u32,
     output: Option<ChildStdout>,
+    errors: Option<thread::JoinHandle<String>>,
+}
+
+/// Keep the first errors and drain the rest, so that the program never waits
+/// for a full pipe.
+fn read_errors(mut stderr: ChildStderr) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut errors = Vec::new();
+        let _ = stderr.by_ref().take(ERRORS_KEPT).read_to_end(&mut errors);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        String::from_utf8_lossy(&errors).into_owned()
+    })
 }
 
 struct Job {
@@ -332,6 +347,8 @@ struct Job {
     duration_ms: u64,
     plays: bool,
     is_muted: bool,
+    /// Whether an earlier run already showed a picture of this clip.
+    has_shown: bool,
 }
 
 struct PooledFrame {
@@ -392,9 +409,10 @@ impl Job {
             }
             if pictures.output.as_mut()?.read_exact(&mut pixels).is_err() {
                 if accel != VideoHwAccel::None && shown == 0 && !playback.is_stopped() {
-                    mark_hw_accel_failed(accel);
-                    accel = VideoHwAccel::None;
                     playback.end(pictures.id);
+                    let errors = pictures.errors.take().and_then(|errors| errors.join().ok());
+                    skip_broken_hw_accel(accel, &errors.unwrap_or_default());
+                    accel = VideoHwAccel::None;
                     spawned = Instant::now();
                     let next =
                         self.spawn_pictures(playback, first_ms, current_shortcut, accel, rotation);
@@ -456,9 +474,11 @@ impl Job {
         if !self.plays || playback.is_stopped() {
             return None;
         }
-        if clock.is_none()
-            && (self.start_ms == 0 || self.duration_ms == 0 || self.start_ms < self.duration_ms)
-        {
+        // The sound may outlast the pictures, so a seek past the last one is the end.
+        let is_past_the_end = self.start_ms > 0
+            && (self.has_shown || (self.duration_ms > 0 && self.start_ms >= self.duration_ms))
+            && self.path.exists();
+        if clock.is_none() && !is_past_the_end {
             return failed("This video cannot be played here. Open it in your video player.");
         }
         let end = Instant::now();
@@ -481,6 +501,11 @@ impl Job {
             VideoHwAccel::Vaapi => self.vaapi_pictures(start_ms, shortcut, rotation),
             VideoHwAccel::None => self.pictures(start_ms, shortcut),
         };
+        command.stderr(if accel == VideoHwAccel::None {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
         playback.spawn(&mut command)
     }
 
@@ -558,7 +583,7 @@ impl Job {
     fn pictures(&self, start_ms: u64, shortcut: &[&str]) -> Command {
         let fill = fill_filter(self.size.0, self.size.1);
         let hwaccel: &[&str] = if self.ffmpeg == "ffmpeg" {
-            &["-hwaccel", "auto"]
+            auto_hw_accel()
         } else {
             &[]
         };
@@ -586,7 +611,8 @@ impl Job {
             .args(["-loglevel", "quiet", "-nodisp", "-autoexit", "-vn", "-ss"])
             .arg(seconds(self.start_ms))
             .arg(&self.path)
-            .stdout(Stdio::null());
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         command
     }
 }
@@ -714,6 +740,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scrub_past_the_last_picture_ends_the_clip() {
+        let folder = folder("tail");
+        let sound = ["-f", "lavfi", "-i", "sine=duration=1.3"];
+        let Some(path) = clip(&folder, "clip.mp4", &sound) else {
+            return;
+        };
+        let mut player = player(path, Some(1300));
+        let first = player.end_scrub(SIZE);
+        assert_eq!(run(&mut player, first).await, 1);
+        let _playing = player.toggle_play(SIZE);
+        player.scrub_to(1100);
+        let seek = player.end_scrub(SIZE);
+        assert_eq!(run(&mut player, seek).await, 0);
+        assert_eq!((player.is_playing, player.position_ms), (false, 1300));
+        assert_eq!(player.error, None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_broken_clip_says_so() {
         let folder = folder("broken");
         if clip(&folder, "clip.mp4", &[]).is_none() {
@@ -808,6 +853,7 @@ mod tests {
             plays: true,
             duration_ms: 5_000,
             is_muted: true,
+            has_shown: false,
         };
         let (tx, mut rx) = mpsc::channel(500);
         let end = job.run(&Playback::new(), &tx);

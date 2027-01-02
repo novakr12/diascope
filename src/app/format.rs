@@ -35,17 +35,17 @@ struct Moment {
 
 impl Moment {
     fn of(taken_at: i64) -> Option<Self> {
-        if taken_at <= 0 {
+        if taken_at == 0 {
             return None;
         }
-        let days = taken_at / 86_400;
+        let days = taken_at.div_euclid(86_400);
         let (year, month, day) = date_of(days);
         Some(Self {
             year,
             month,
             day,
-            weekday: WEEKDAYS[(days % 7) as usize],
-            seconds: taken_at % 86_400,
+            weekday: WEEKDAYS[days.rem_euclid(7) as usize],
+            seconds: taken_at.rem_euclid(86_400),
         })
     }
 
@@ -69,7 +69,7 @@ impl Moment {
 
 fn date_of(days: i64) -> (i64, u32, u32) {
     let days = days + 719_468;
-    let (era, day) = (days / 146_097, days % 146_097);
+    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
     let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
     let day = day - (365 * year + year / 4 - year / 100);
     let month = (5 * day + 2) / 153;
@@ -211,6 +211,10 @@ mod tests {
     #[test]
     fn dates_are_right_around_leap_days_and_year_ends() {
         for (taken_at, label) in [
+            (i64::from(i32::MIN), "Fri, Dec 13, 1901 · 20:45"),
+            (-152_668_800, "Mon, Mar 1, 1965 · 0:00"),
+            (-DAY, "Wed, Dec 31, 1969 · 0:00"),
+            (-1, "Wed, Dec 31, 1969 · 23:59"),
             (1, "Thu, Jan 1, 1970 · 0:00"),
             (DAY - 1, "Thu, Jan 1, 1970 · 23:59"),
             (365 * DAY - 1, "Thu, Dec 31, 1970 · 23:59"),
@@ -229,8 +233,8 @@ mod tests {
 
     #[test]
     fn every_day_follows_the_one_before() {
-        let mut last = date_of(0);
-        for days in 1..200_000 {
+        let mut last = date_of(-800_000);
+        for days in -799_999..200_000 {
             let (year, month, day) = date_of(days);
             let is_next = match (month, day) {
                 (1, 1) => last == (year - 1, 12, 31),
@@ -256,14 +260,14 @@ mod tests {
 
     #[test]
     fn items_without_a_date_say_so() {
-        for taken_at in [0, -5, i64::MIN] {
-            assert_eq!(month_of(taken_at), None);
-            assert_eq!(month_label(taken_at), "Undated");
-            assert_eq!(day_label(taken_at), "Undated");
-            assert_eq!(date_label(taken_at), "Unknown date");
-            assert_eq!(full_date(taken_at), "Unknown");
+        assert_eq!(month_of(0), None);
+        assert_eq!(month_label(0), "Undated");
+        assert_eq!(day_label(0), "Undated");
+        assert_eq!(date_label(0), "Unknown date");
+        assert_eq!(full_date(0), "Unknown");
+        for taken_at in [i64::MIN, i64::MAX] {
+            assert!(month_of(taken_at).is_some());
         }
-        assert!(month_of(i64::MAX).is_some());
     }
 
     #[test]

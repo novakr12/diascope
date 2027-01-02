@@ -139,8 +139,8 @@ pub enum Message {
     ImageCopied(Result<(), String>),
     ToggleStarFilter,
     ToggleStar(u64),
-    StarToggled(u64, Result<bool, String>),
-    StarredLoaded(HashSet<u64>),
+    Starred(u64, Vec<u64>, Result<bool, String>),
+    StarredLoaded(u64, HashSet<u64>),
     ToggleSlideshow,
     SlideshowTick,
     SelectTile(usize, bool, bool),
@@ -217,8 +217,8 @@ pub struct App {
     scroll: f64,
     thumbnails: Thumbnails,
     selected: Option<usize>,
-    multi_selected: HashSet<usize>,
-    multi_anchor: Option<usize>,
+    multi_selected: HashSet<u64>,
+    multi_anchor: Option<u64>,
     starred: HashSet<u64>,
     slideshow: bool,
     dropline_available: bool,
@@ -330,12 +330,7 @@ impl App {
         } else {
             system::theme().map(Message::SystemTheme)
         };
-        let starred = {
-            let db = app.library.db.clone();
-            Task::perform(blocking(move || db.starred_ids()), |res| {
-                Message::StarredLoaded(res.unwrap_or_default())
-            })
-        };
+        let starred = app.load_starred();
         (app, Task::batch([share, theme, starred]))
     }
 
@@ -391,6 +386,9 @@ impl App {
                 self.stats = stats;
                 if added == 0 && removed == 0 {
                     Task::none()
+                } else if added > 0 && removed > 0 {
+                    // Renames and moves may have transferred stars to new media ids.
+                    Task::batch([self.refresh(), self.load_starred()])
                 } else {
                     self.refresh()
                 }
@@ -688,8 +686,8 @@ impl App {
             Message::ImageCopied(result) => self.on_image_copied(result),
             Message::ToggleStarFilter => self.on_toggle_star_filter(),
             Message::ToggleStar(id) => self.on_toggle_star(id),
-            Message::StarToggled(id, result) => self.on_star_toggled(id, result),
-            Message::StarredLoaded(ids) => self.on_starred_loaded(ids),
+            Message::Starred(library, ids, result) => self.on_starred(library, &ids, result),
+            Message::StarredLoaded(library, ids) => self.on_starred_loaded(library, ids),
             Message::ToggleSlideshow => self.on_toggle_slideshow(),
             Message::SlideshowTick => self.on_slideshow_tick(),
             Message::SelectTile(index, _ctrl, shift) => self.on_select_tile(index, shift),
@@ -802,6 +800,11 @@ impl App {
             self.replace_timeline(items);
             self.selected = selected.and_then(|id| self.timeline.position(id));
         }
+        if !self.multi_selected.is_empty() || self.multi_anchor.is_some() {
+            let shown: HashSet<u64> = self.timeline.items.iter().map(|item| item.id).collect();
+            self.multi_selected.retain(|id| shown.contains(id));
+            self.multi_anchor.take_if(|id| !shown.contains(id));
+        }
         let viewer = self.sync_viewer();
         Task::batch([self.load_thumbnails(), viewer])
     }
@@ -889,19 +892,29 @@ impl App {
         self.timeline = Timeline::default();
         self.resized_from = None;
         self.thumbnails = Thumbnails::default();
+        self.thumbnails
+            .set_budget(self.memory_mode.grid_cache_bytes());
         self.folders = FolderTree::default();
         self.stats = LibraryStats::default();
         self.load = Load::Loading;
         self.starts_at_top = true;
         self.is_refreshing = false;
         self.selected = None;
-        self.viewer = None;
+        self.multi_selected.clear();
+        self.multi_anchor = None;
+        self.starred.clear();
+        self.drop_viewer();
         self.preview_cache.clear();
-        self.reset_video(None);
-        self.flight = None;
         self.scroll = 0.0;
         let name = self.library_name();
-        self.notify(format!("Opened {name}"))
+        Task::batch([self.notify(format!("Opened {name}")), self.load_starred()])
+    }
+
+    fn load_starred(&self) -> Task<Message> {
+        let (db, library) = (self.library.db.clone(), self.library_number);
+        Task::perform(blocking(move || db.starred_ids()), move |ids| {
+            Message::StarredLoaded(library, ids.unwrap_or_default())
+        })
     }
 
     fn library_name(&self) -> String {

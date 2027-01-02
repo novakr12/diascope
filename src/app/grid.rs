@@ -30,7 +30,7 @@ pub struct Grid<'a> {
     pub scroll: f64,
     pub scale: f32,
     pub selected: Option<usize>,
-    pub multi_selected: &'a HashSet<usize>,
+    pub multi_selected: &'a HashSet<u64>,
     pub starred: &'a HashSet<u64>,
     pub away: Option<u64>,
     pub palette: Palette,
@@ -392,6 +392,8 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                     shell.capture_event();
                 }
             }
+            // Something drawn over the grid took the finger.
+            Event::Touch(touch::Event::FingerPressed { .. }) if cursor.is_levitating() => {}
             Event::Touch(event) => self.touched(state, *event, bounds, shell),
             _ => {}
         }
@@ -462,7 +464,8 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                 if self.timeline.items[tile.index].is_video {
                     self.draw_video_badge(renderer, tile, *place);
                 }
-                if self.starred.contains(&self.timeline.items[tile.index].id) {
+                let id = self.timeline.items[tile.index].id;
+                if self.starred.contains(&id) {
                     let badge = Rectangle {
                         x: place.x + place.width - 14.0,
                         y: place.y + 6.0,
@@ -482,8 +485,7 @@ impl Widget<Message, Theme, Renderer> for Grid<'_> {
                         Color::from_rgb8(0xFB, 0xBF, 0x24),
                     );
                 }
-                let ring = if self.multi_selected.contains(&tile.index)
-                    || self.selected == Some(tile.index)
+                let ring = if self.multi_selected.contains(&id) || self.selected == Some(tile.index)
                 {
                     Some((3.0, self.palette.focus))
                 } else {

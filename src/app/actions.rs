@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use diascope::db::{MediaItem, MediaKind, TimelineItem};
-use diascope::thumbs::{ThumbSize, safe_resolve_original};
+use diascope::thumbs::{LARGEST_EDGE, ThumbSize, safe_resolve_original};
 use iced::{Point, Size, Task, Vector};
 
 use super::dialogs;
@@ -271,10 +271,21 @@ impl App {
         if media.kind == MediaKind::Video {
             return self.notify("Cannot copy a video to the clipboard");
         }
-        let (root, rel_path) = (self.library.root_dir.clone(), media.rel_path.clone());
-        let work = blocking(move || {
-            dialogs::copy_image_to_clipboard(safe_resolve_original(&root, &rel_path)?)
-        });
+        let (library, media) = (self.library.clone(), media.clone());
+        let work = async move {
+            let root = library.root_dir;
+            let decoded = if dialogs::needs_decoding(&media.rel_path) {
+                let picture = library.thumbs.original(&root, &media, LARGEST_EDGE);
+                Some(picture.await?)
+            } else {
+                None
+            };
+            blocking(move || {
+                let path = safe_resolve_original(&root, &media.rel_path)?;
+                dialogs::copy_image_to_clipboard(path, decoded)
+            })
+            .await
+        };
         Task::perform(work, Message::ImageCopied)
     }
 
@@ -288,35 +299,43 @@ impl App {
     pub(super) fn on_toggle_star_filter(&mut self) -> Task<Message> {
         self.query.starred_only = !self.query.starred_only;
         self.multi_selected.clear();
+        self.multi_anchor = None;
         self.reload()
     }
 
     pub(super) fn on_toggle_star(&mut self, id: u64) -> Task<Message> {
-        let db = self.library.db.clone();
+        let (db, library) = (self.library.db.clone(), self.library_number);
         let media_id = format!("{id:016x}");
         Task::perform(blocking(move || db.toggle_star(&media_id)), move |res| {
-            Message::StarToggled(id, res)
+            Message::Starred(library, vec![id], res)
         })
     }
 
-    pub(super) fn on_star_toggled(
+    pub(super) fn on_starred(
         &mut self,
-        id: u64,
+        library: u64,
+        ids: &[u64],
         result: Result<bool, String>,
     ) -> Task<Message> {
         let is_starred = match result {
             Ok(is_starred) => is_starred,
             Err(err) => return self.notify(err),
         };
-        if is_starred {
-            self.starred.insert(id);
-        } else {
-            self.starred.remove(&id);
+        if library != self.library_number {
+            return Task::none();
         }
-        let msg = if is_starred {
-            "Added to Favorites"
-        } else {
-            "Removed from Favorites"
+        for &id in ids {
+            if is_starred {
+                self.starred.insert(id);
+            } else {
+                self.starred.remove(&id);
+            }
+        }
+        let msg = match (ids.len(), is_starred) {
+            (1, true) => "Added to Favorites".to_owned(),
+            (1, false) => "Removed from Favorites".to_owned(),
+            (count, true) => format!("Starred {count} items"),
+            (count, false) => format!("Unstarred {count} items"),
         };
         let reload = if self.query.starred_only && !is_starred {
             self.reload()
@@ -326,8 +345,10 @@ impl App {
         Task::batch([self.notify(msg), reload])
     }
 
-    pub(super) fn on_starred_loaded(&mut self, ids: HashSet<u64>) -> Task<Message> {
-        self.starred = ids;
+    pub(super) fn on_starred_loaded(&mut self, library: u64, ids: HashSet<u64>) -> Task<Message> {
+        if library == self.library_number {
+            self.starred = ids;
+        }
         Task::none()
     }
 
@@ -362,25 +383,17 @@ impl App {
     }
 
     pub(super) fn on_select_tile(&mut self, index: usize, shift: bool) -> Task<Message> {
-        if shift {
-            if let Some(anchor) = self.multi_anchor {
-                let (lo, hi) = if anchor <= index {
-                    (anchor, index)
-                } else {
-                    (index, anchor)
-                };
-                for i in lo..=hi {
-                    if i < self.timeline.items.len() {
-                        self.multi_selected.insert(i);
-                    }
-                }
-            } else {
-                self.multi_selected.insert(index);
-                self.multi_anchor = Some(index);
-            }
-        } else if !self.multi_selected.remove(&index) {
-            self.multi_selected.insert(index);
-            self.multi_anchor = Some(index);
+        let Some(id) = self.timeline.items.get(index).map(|item| item.id) else {
+            return Task::none();
+        };
+        let anchor = self.multi_anchor.and_then(|id| self.timeline.position(id));
+        if let Some(anchor) = anchor.filter(|_| shift) {
+            let range = anchor.min(index)..=anchor.max(index);
+            let items = &self.timeline.items[range];
+            self.multi_selected.extend(items.iter().map(|item| item.id));
+        } else if shift || !self.multi_selected.remove(&id) {
+            self.multi_selected.insert(id);
+            self.multi_anchor = Some(id);
         }
         Task::none()
     }
@@ -392,47 +405,23 @@ impl App {
     }
 
     pub(super) fn on_star_selected(&mut self) -> Task<Message> {
-        let ids: Vec<u64> = self
-            .multi_selected
-            .iter()
-            .filter_map(|&idx| self.timeline.items.get(idx).map(|i| i.id))
-            .collect();
+        let ids: Vec<u64> = self.multi_selected.drain().collect();
+        self.multi_anchor = None;
         if ids.is_empty() {
             return Task::none();
         }
-        let all_starred = ids.iter().all(|id| self.starred.contains(id));
-        let target = !all_starred;
-        for &id in &ids {
-            if target {
-                self.starred.insert(id);
-            } else {
-                self.starred.remove(&id);
-            }
-        }
-        let db = self.library.db.clone();
+        let target = !ids.iter().all(|id| self.starred.contains(id));
+        let (db, library) = (self.library.db.clone(), self.library_number);
         let hex_ids: Vec<String> = ids.iter().map(|id| format!("{id:016x}")).collect();
-        let count = ids.len();
-        self.multi_selected.clear();
-        self.multi_anchor = None;
-        let save = Task::future(blocking(move || db.set_starred(&hex_ids, target))).discard();
-        let msg = if target {
-            format!("Starred {count} items")
-        } else {
-            format!("Unstarred {count} items")
-        };
-        let reload = if self.query.starred_only && !target {
-            self.reload()
-        } else {
-            Task::none()
-        };
-        Task::batch([save, self.notify(msg), reload])
+        let save = blocking(move || db.set_starred(&hex_ids, target).map(|()| target));
+        Task::perform(save, move |res| Message::Starred(library, ids, res))
     }
 
     pub(super) fn on_copy_selected_paths(&mut self) -> Task<Message> {
         let ids: Vec<String> = self
             .multi_selected
             .iter()
-            .filter_map(|&idx| self.timeline.items.get(idx).map(TimelineItem::media_id))
+            .map(|id| format!("{id:016x}"))
             .collect();
         if ids.is_empty() {
             return Task::none();
@@ -538,16 +527,22 @@ impl App {
         }
     }
 
+    /// Close the viewer without flying back to a tile that may be gone.
+    pub(super) fn drop_viewer(&mut self) {
+        self.slideshow = false;
+        if let Some(viewer) = self.viewer.take() {
+            self.preview_cache = viewer.into_previews();
+        }
+        self.reset_video(None);
+        self.flight = None;
+    }
+
     pub(super) fn sync_viewer(&mut self) -> Task<Message> {
         let Some(viewer) = &mut self.viewer else {
             return Task::none();
         };
         let Some(index) = self.timeline.position(viewer.item.id) else {
-            if let Some(viewer) = self.viewer.take() {
-                self.preview_cache = viewer.into_previews();
-            }
-            self.reset_video(None);
-            self.flight = None;
+            self.drop_viewer();
             return self.load_thumbnails();
         };
         let item = self.timeline.items[index];

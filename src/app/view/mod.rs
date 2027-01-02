@@ -15,7 +15,7 @@ use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::tooltip::Position;
 use iced::widget::{
-    Scrollable, Space, button, column, container, row, scrollable, stack, text, tooltip,
+    Scrollable, Space, button, column, container, opaque, row, scrollable, stack, text, tooltip,
 };
 use iced::{Alignment, Color, Element, Font, Length, font};
 
@@ -210,7 +210,7 @@ impl App {
             10.0,
         ));
         Some(
-            container(pill)
+            container(opaque(pill))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_right(Length::Fill)
@@ -225,11 +225,7 @@ impl App {
             return None;
         }
         let count = self.multi_selected.len();
-        let ids: Vec<u64> = self
-            .multi_selected
-            .iter()
-            .filter_map(|&idx| self.timeline.items.get(idx).map(|i| i.id))
-            .collect();
+        let ids: Vec<u64> = self.multi_selected.iter().copied().collect();
         let mut bar = row![
             text(format!("{count} selected"))
                 .size(12.5)
@@ -266,7 +262,7 @@ impl App {
             12.0,
         ));
         Some(
-            container(card)
+            container(opaque(card))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)

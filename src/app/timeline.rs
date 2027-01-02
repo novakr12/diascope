@@ -72,7 +72,7 @@ pub fn aspect_of(item: &TimelineItem) -> f32 {
 }
 
 fn day_of(item: &TimelineItem) -> Option<i64> {
-    (item.taken_at > 0).then_some(item.taken_at / SECONDS_PER_DAY)
+    (item.taken_at != 0).then_some(item.taken_at.div_euclid(SECONDS_PER_DAY))
 }
 
 impl Timeline {
@@ -299,6 +299,7 @@ mod tests {
             id,
             taken_at,
             mtime_ns: 1,
+            size_bytes: 1,
             width: size.0,
             height: size.1,
             is_video: false,
@@ -525,6 +526,18 @@ mod tests {
         }
         assert_eq!(timeline.days.len(), 5, "four dated days and one undated");
         assert_eq!(anchors.len(), 3, "the undated photo gets no anchor");
+    }
+
+    #[test]
+    fn photos_from_before_1970_keep_their_days() {
+        let items = [1, 0, -1, -DAY, -DAY - 1, -400 * DAY]
+            .into_iter()
+            .zip(1..)
+            .map(|(taken_at, id)| item(id, taken_at, (4000, 3000)))
+            .collect();
+        let timeline = Timeline::new(items, 1266.0, None);
+        let days: Vec<_> = timeline.days.iter().map(|day| day.items.clone()).collect();
+        assert_eq!(days, [0..1, 1..2, 2..4, 4..5, 5..6]);
     }
 
     #[test]

@@ -1028,6 +1028,10 @@ body.nav-collapsed .content {
 /* Zoom lives entirely in a compositor transform on the media element, so
    the stage keeps its grid layout (`overflow: hidden`) and never shifts
    layout or spawns scrollbars — one code path for photos and videos. */
+.lb-stage.is-zoomed {
+  touch-action: none;
+}
+
 .lb-stage.is-zoomed .lb-media {
   cursor: grab;
   will-change: transform;

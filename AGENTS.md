@@ -5,9 +5,11 @@ and an `iced` desktop UI. This map is the fastest way to orient yourself.
 
 ## Layout
 
-- `src/db/` — private SQLite index owned by Diascope. Schema includes a `starred` table
-  for favorites, plus covering indexes so list/timeline queries are index-only. No table
-  here ever mirrors or mutates user library metadata.
+- `src/db/` — private SQLite index owned by Diascope. Favorites live in a
+  separate `favorites.sqlite` in the user data directory, keyed by library; the `starred`
+  table is the fallback when that file cannot be opened and is migrated from older versions.
+  Covering indexes keep list/timeline queries index-only. No table here ever mirrors or
+  mutates user library metadata.
 - `src/scanner/` — filesystem walk, EXIF and video metadata extraction, and the
   filesystem watcher that feeds incremental rescans into the index.
 - `src/thumbs/` — thumbnail generation (backend): plain photos, HEIF/HEIC decoding, and
@@ -24,8 +26,9 @@ and an `iced` desktop UI. This map is the fastest way to orient yourself.
 ## Invariants
 
 - **Zero writes to the user's photo library.** No creates, renames, deletes, chmods, or
-  sidecar files in the scanned tree. Favorites (`starred`) and thumbnails live only in
-  Diascope's private cache directory. Treat any write path into library roots as a bug.
+  sidecar files in the scanned tree. The index and thumbnails live only in Diascope's
+  private cache directory, favorites in `favorites.sqlite` in the user data directory.
+  Treat any write path into library roots as a bug.
 - **Both build flavors must be clean.** Default (desktop) and `--no-default-features`
   (headless) builds must both pass clippy and tests. Guard desktop-only code behind the
   relevant feature/cfg rather than letting it leak into headless.

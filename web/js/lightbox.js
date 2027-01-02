@@ -231,8 +231,12 @@ export function syncLightbox() {
     return;
   }
   index = position;
-  if (state.items[index].mtime_ns === current.mtime_ns) updatePosition();
-  else showCurrent();
+  const latest = state.items[index];
+  if (latest.mtime_ns === current.mtime_ns && latest.size_bytes === current.size_bytes) {
+    updatePosition();
+  } else {
+    showCurrent();
+  }
 }
 
 function onZoomChange() {
@@ -257,7 +261,8 @@ function onTouchEnd(event) {
 
 function bindSwipe() {
   stage.addEventListener('touchstart', ({ touches }) => {
-    touch = touches.length === 1 && !isZoomed()
+    const viewportZoomed = (window.visualViewport?.scale ?? 1) > 1.01;
+    touch = touches.length === 1 && !isZoomed() && !viewportZoomed
       ? { x: touches[0].clientX, y: touches[0].clientY, time: Date.now() }
       : null;
   }, { passive: true });

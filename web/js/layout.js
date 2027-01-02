@@ -60,7 +60,7 @@ function openDay({ days, items, height, metrics }, start) {
   const previous = days.at(-1);
   const day = {
     key: dayKeyOf(date),
-    since: date ? Math.max(1, midnight) : -Infinity,
+    since: date ? midnight || 1 : 0,
     start,
     end: start,
     titled: false,

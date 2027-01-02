@@ -89,11 +89,14 @@ test('a deleted photo leaves and an edited photo gets its new picture', async ({
   await gallery.settle();
   library.remove('Phone/IMG_00001.bmp');
   library.photo('Phone/IMG_00002.bmp', { age: HOUR - 60, width: 24, height: 32, color: [10, 230, 60] });
+  library.photo('Phone/IMG_00003.bmp', { age: 1.5 * HOUR, width: 32, height: 32, color: [10, 230, 60] });
   await expect(gallery.tile('IMG_00001.bmp')).toHaveCount(0);
-  await expect.poll(async () => {
-    const color = await centerColor(gallery.tile('IMG_00002.bmp'));
-    return Math.max(...color.map((value, index) => Math.abs(value - [10, 230, 60][index])));
-  }).toBeLessThan(COLOR_TOLERANCE);
+  for (const name of ['IMG_00002.bmp', 'IMG_00003.bmp']) {
+    await expect.poll(async () => {
+      const color = await centerColor(gallery.tile(name));
+      return Math.max(...color.map((value, index) => Math.abs(value - [10, 230, 60][index])));
+    }).toBeLessThan(COLOR_TOLERANCE);
+  }
 });
 
 test('the focus moves to the next photo when the focused one is deleted', async ({ gallery, library }) => {

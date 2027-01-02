@@ -29,6 +29,7 @@ export class Server {
       DIASCOPE_CACHE_DIR: join(this.home, 'cache'),
       XDG_CONFIG_HOME: join(this.home, 'config'),
       XDG_CACHE_HOME: join(this.home, 'xdg-cache'),
+      XDG_DATA_HOME: join(this.home, 'data'),
       APPDATA: join(this.home, 'config'),
       LOCALAPPDATA: join(this.home, 'xdg-cache')
     };

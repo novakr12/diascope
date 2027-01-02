@@ -77,7 +77,7 @@ export function hexToRgba(hex, alpha) {
 
 export function dateOf(item) {
   const seconds = Number(item?.taken_at);
-  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  if (!Number.isFinite(seconds) || seconds === 0) return null;
   const date = new Date(seconds * 1000);
   return Number.isNaN(date.getTime()) ? null : date;
 }

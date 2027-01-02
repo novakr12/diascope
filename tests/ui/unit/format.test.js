@@ -43,10 +43,14 @@ test('hexToRgba rejects bad input', () => {
   assert.equal(hexToRgba(null, 1), null);
 });
 
-test('dateOf needs a positive timestamp', () => {
+test('dateOf needs a timestamp', () => {
   assert.equal(dateOf({ taken_at: 0 }), null);
-  assert.equal(dateOf({ taken_at: -5 }), null);
   assert.equal(dateOf({ taken_at: NaN }), null);
+});
+
+test('dates before 1970 are real dates', () => {
+  assert.equal(monthLabelOf({ taken_at: -152668800 }), 'March 1965');
+  assert.equal(dayLabelOf({ taken_at: -1 }), 'Wed, Dec 31');
 });
 
 test('undated items get Undated labels', () => {

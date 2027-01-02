@@ -32,11 +32,11 @@ export async function fetchMediaPage({ filter, after, limit, signal }) {
 }
 
 export function thumbUrl(item, size) {
-  return `/api/thumb/${encodeURIComponent(item.id)}?size=${size}&v=${item.mtime_ns}`;
+  return `/api/thumb/${encodeURIComponent(item.id)}?size=${size}&v=${item.mtime_ns}-${item.size_bytes}`;
 }
 
 export function originalUrl(item) {
-  return `/api/original/${encodeURIComponent(item.id)}?v=${item.mtime_ns}`;
+  return `/api/original/${encodeURIComponent(item.id)}?v=${item.mtime_ns}-${item.size_bytes}`;
 }
 
 export function downloadUrl(item) {

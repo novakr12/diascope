@@ -224,6 +224,14 @@ test('items without a date share an undated day', () => {
   assert.equal(timeline.days[0].key, 'undated');
 });
 
+test('photos from before 1970 keep their days', () => {
+  const items = [1, 0, -1, -86400, -86401].map((taken_at, index) => photo(`p${index}`, { taken_at }));
+  const { days } = buildTimeline(items, METRICS);
+  assert.deepEqual(days.map(({ key, start, end }) => [key, start, end]), [
+    ['1970-01-01', 0, 1], ['undated', 1, 2], ['1969-12-31', 2, 4], ['1969-12-30', 4, 5]
+  ]);
+});
+
 test('days end at midnight of the stored date in every time zone', () => {
   const midnight = Date.UTC(2026, 2, 20) / 1000;
   const items = [photo('late', { taken_at: midnight + 86399 }), photo('early', { taken_at: midnight }),

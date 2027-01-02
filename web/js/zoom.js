@@ -142,7 +142,8 @@ function isOnVideoControls(event) {
 }
 
 function startDrag(event) {
-  if (!isZoomed() || event.button !== 0 || event.pointerType === 'touch' || isOnVideoControls(event)) return;
+  if (!isZoomed() || !event.isPrimary || isOnVideoControls(event)) return;
+  if (event.pointerType !== 'touch' && event.button !== 0) return;
   drag = { id: event.pointerId, x: event.clientX, y: event.clientY, panX, panY, hasMoved: false };
 }
 

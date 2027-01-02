@@ -61,7 +61,7 @@ function createTile(item) {
 }
 
 function updateTile(tile, item, { left, top, width, height }) {
-  if (tile.item?.mtime_ns !== item.mtime_ns) {
+  if (tile.item?.mtime_ns !== item.mtime_ns || tile.item.size_bytes !== item.size_bytes) {
     unloaded.add(tile);
     if (tile.duration) tile.duration.textContent = item.duration_ms > 0 ? formatDuration(item.duration_ms) : '';
   }

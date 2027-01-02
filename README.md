@@ -253,7 +253,11 @@ Measured on Linux with a library of 20,000 photos:
   and the Docker image. See [`packaging/README.md`](packaging/README.md).
 
 The cache directory holds `library.sqlite` and a `thumbs/` subfolder; both are safe to delete at
-any time and are rebuilt on the next start.
+any time and are rebuilt on the next start. Favorites are stored separately in `favorites.sqlite`
+under your user data directory so clearing the cache never loses them.
+
+A file counts as changed when its size or modification time changes. An edit that keeps both, such as
+`exiftool -P` rewriting an existing orientation in place, is not noticed until you `touch` the file.
 
 ## Tests
 
